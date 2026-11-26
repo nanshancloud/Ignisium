@@ -8,8 +8,8 @@ the host. It aims at a small stable API that can evolve for years.
 
 ## Status
 
-Early development. Weeks 1 to 11 of the development plan are done: a document
-model, two storage backends and an edit pipeline.
+Early development. Weeks 1 to 12 of the development plan are done: a document
+model, two storage backends, an edit pipeline and a long-line baseline.
 
 ```text
 Document<S> ──► TextStore ──► StringTextStore ──► String
@@ -25,6 +25,8 @@ Document<S> ──► TextStore ──► StringTextStore ──► String
 | Remote edits | `EditBatch` names its revision; a stale batch is rejected |
 | Offset map | `AppliedEdits` tells a host where a cursor or a range moved |
 | Backends | `StringTextStore` (default) and `RopeTextStore` (opt-in, experimental) |
+| Replacements | `TextStore::replace`: one store call per edit, one tree walk on the rope |
+| Long lines | 10/100 MiB baseline; zero-copy `for_each_in` viewports; sibling coalescing after deletes |
 | Tests | one conformance suite runs against every backend |
 
 Missing: line index, selection, undo, search, styling, layout, rendering and the
@@ -73,6 +75,7 @@ ADR-0014).
 | [`docs/decisions/`](docs/decisions) | architecture decision records |
 | [`docs/design/`](docs/design) | position model, storage evaluation, open design gaps |
 | [`docs/benchmark/`](docs/benchmark) | measured results and the requirements behind them |
+| [`docs/benchmark/long-line-week12.md`](docs/benchmark/long-line-week12.md) | 10/100 MiB single-line baseline and the chunk-size decision |
 
 ## Development
 
@@ -90,15 +93,16 @@ cargo bench --bench backends    # string vs rope, one document at a time
 cargo bench --bench edit_batch  # batch validation and apply, 1k and 10k edits
 ```
 
-The probes in `tests/backend_probe.rs` and `tests/scaling.rs` are `#[ignore]`d
-because they allocate hundreds of megabytes and share a global allocation
-counter; run them one at a time:
+The probes in `tests/backend_probe.rs`, `tests/scaling.rs` and
+`tests/long_line_probe.rs` are `#[ignore]`d because they allocate tens or
+hundreds of megabytes; run them one at a time:
 
 ```powershell
 cargo test --release --test scaling -- --ignored --nocapture
 cargo test --release --test backend_probe backend_comparison -- --ignored --nocapture
 cargo test --release --test backend_probe memory_comparison -- --ignored --nocapture
 cargo test --release --test backend_probe read_strategy_comparison -- --ignored --nocapture
+cargo test --release --test long_line_probe -- --ignored --nocapture
 ```
 
 ## License

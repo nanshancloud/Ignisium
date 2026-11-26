@@ -167,7 +167,13 @@ fn for_each_in_reads_the_same_text_on_both_backends() {
 
         assert_eq!(rope_text, string_text);
         assert_eq!(rope_text, string.text_in(range).unwrap());
-        assert!(rope_pieces >= 1);
+
+        // An empty range visits nothing on either backend (W12).
+        if range.is_empty() {
+            assert_eq!(rope_pieces, 0, "an empty range visited a piece");
+        } else {
+            assert!(rope_pieces >= 1);
+        }
     }
 }
 

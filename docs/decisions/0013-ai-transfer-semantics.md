@@ -5,9 +5,11 @@
 Accepted. **Decisions 1, 2 and 4 are implemented** (week 11, together with
 ADR-0012): `EditBatch` / `apply_batch` / `StaleRevision` / `AppliedEdits` /
 `OffsetMap`, same-offset insertion ordering, and the stoppable read.
-Decision 3 (one batch per flush, session in the host) is a policy for the
-adapter and lands in week 12 with it; decision 5 (shared nodes) in week 13;
-decision 6 is a documented requirement from week 12 on.
+Decision 3 (one batch per flush, session in the host) was recorded as host
+policy in week 12; it adds no core API, and the adapter that would measure
+tokens/s does not exist yet. Decision 6 is supported by the week 12 long-line
+measurements (`docs/benchmark/long-line-week12.md`). Decision 5 (shared nodes)
+is week 13.
 
 Where the decisions live now:
 
@@ -296,7 +298,7 @@ measurement and not a claim.
 | Week | Work | Gate |
 |---|---|---|
 | 11 | ADR-0012 decisions 1 to 5 and 7; `EditBatch` + `apply_batch` + `StaleRevision` + `AppliedEdits` (G2, G3); same-offset insertion ordering; cross-backend conformance suite (G8) | a stale batch is rejected before validation; two insertions at one offset read in batch order; mapping a hit through a batch costs O(log n); the 10 000-edit sweep is benchmarked against the pairwise loop |
-| 12 | flush policy in the adapter; `TextStore::replace` and its rope override; rope as the documented backend for machine-rate documents at or above 1 MiB; long lines | tokens per second on both backends at 1, 10 and 100 MiB; revisions per 1000-token stream |
+| 12 | flush policy recorded as host state; `TextStore::replace` and its rope override; rope as the documented backend for machine-rate documents at or above 1 MiB; long-line baseline | `docs/benchmark/long-line-week12.md` at 10 and 100 MiB; tokens/s and revisions per stream **not measured** (no adapter yet) |
 | 13 | node persistence (G5), pulled forward from week 18 | cloning a 100 MiB document under 1 µs, no allocation |
 | 15 | multi-cursor and undo consume `OffsetMap`: an inverse edit expressed in post-batch coordinates | a 1000-cursor batch maps in one pass |
 | 18 | search: the first caller that breaks out of `for_each_in` | a scan stops at the first hit |

@@ -343,11 +343,9 @@ impl<S: TextStore> Document<S> {
         let result = match edit.kind() {
             EffectiveKind::Insert { offset, text } => self.store.insert(offset, text),
             EffectiveKind::Delete { range } => self.store.delete(range),
-            EffectiveKind::Replace { range, text } => {
-                // `range.start` stays a character boundary after the removal.
-                self.store.delete(range)?;
-                self.store.insert(range.start, text)
-            }
+            // One edit is one store call: the backend owns the traversal and
+            // the contract that a validated range cannot fail (G12).
+            EffectiveKind::Replace { range, text } => self.store.replace(range, text),
         };
 
         debug_assert!(result.is_ok(), "a validated edit must not fail: {result:?}");

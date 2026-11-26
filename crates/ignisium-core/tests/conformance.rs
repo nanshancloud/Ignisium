@@ -68,9 +68,12 @@ fn suite<S: TextStore>(load: fn(&str) -> S) {
             collected, expected,
             "{current:?} read differently piece by piece"
         );
-        // A non-empty range is visited at least once; an empty one may be
-        // visited zero or one time, with nothing.
-        assert!(pieces >= 1 || current.is_empty());
+        // An empty range has no pieces to visit on either backend (W12).
+        if current.is_empty() {
+            assert_eq!(pieces, 0, "an empty range visited a piece");
+        } else {
+            assert!(pieces >= 1);
+        }
 
         // A stop is not an error, and it stops at the first piece.
         let mut visited = 0;
@@ -81,9 +84,10 @@ fn suite<S: TextStore>(load: fn(&str) -> S) {
         });
 
         assert_eq!(outcome, Ok(()));
-        assert!(visited <= 1);
 
-        if !current.is_empty() {
+        if current.is_empty() {
+            assert_eq!(visited, 0, "an empty range invoked the visitor");
+        } else {
             assert_eq!(visited, 1);
         }
     }
@@ -168,6 +172,25 @@ fn suite<S: TextStore>(load: fn(&str) -> S) {
     assert_eq!(document.text(), "aXYbc");
     assert_eq!(document.revision().as_u64(), 1);
 
+    // -- replace is one operation on the store ----------------------------
+
+    let mut document = Document::from_store(load("Hello world"));
+    document.replace(range(6, 11), "there").unwrap();
+    assert_eq!(document.text(), "Hello there");
+    assert_eq!(document.revision().as_u64(), 1);
+
+    let mut document = Document::from_store(load("Hello world"));
+    document.replace(range(5, 5), ",").unwrap();
+    assert_eq!(document.text(), "Hello, world");
+
+    let mut document = Document::from_store(load("Hello world"));
+    document.replace(range(0, 6), "").unwrap();
+    assert_eq!(document.text(), "world");
+
+    let mut document = Document::from_store(load("你好世界"));
+    document.replace(range(0, 3), "您").unwrap();
+    assert_eq!(document.text(), "您好世界");
+
     // -- the revision guard and the map ----------------------------------
 
     let mut document = Document::from_store(load("one two three"));
@@ -212,7 +235,37 @@ fn suite<S: TextStore>(load: fn(&str) -> S) {
     // -- validated means infallible (G12) --------------------------------
 
     validated_edits_never_fail(load);
+    validated_replaces_never_fail(load);
     a_checked_batch_applies(load);
+}
+
+/// `TextStore::replace` is one call in the edit pipeline (G12): after the
+/// position model has accepted a range, the backend cannot refuse it.
+fn validated_replaces_never_fail<S: TextStore>(load: fn(&str) -> S) {
+    let text = "a中b文c";
+
+    for start in 0..=text.len() {
+        if !text.is_char_boundary(start) {
+            continue;
+        }
+
+        for end in start..=text.len() {
+            if !text.is_char_boundary(end) {
+                continue;
+            }
+
+            let mut store = load(text);
+            let current = range(start, end);
+
+            assert_eq!(store.validate_range(current), Ok(()));
+            assert_eq!(
+                store.replace(current, "X"),
+                Ok(()),
+                "replace of {current:?} was validated and then refused"
+            );
+            assert_eq!(store.len(), start + 1 + (text.len() - end));
+        }
+    }
 }
 
 /// Once the position model has accepted a range, the backend does not refuse

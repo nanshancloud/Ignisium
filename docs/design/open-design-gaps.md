@@ -281,8 +281,8 @@ into a test that cannot be forgotten.
 | No `Document::validate_offset` convenience call | a host must combine `len` and `is_char_boundary` and can get the order wrong | week 10, with G6 |
 | `RopeTextStore::text` always allocates | a host that wants "the whole text, if cheap" cannot ask; `for_each_in` covers ranges, not the whole text | week 28 |
 | No `Rope::chunk_sizes` / memory query | the overhead was measured in week 10 (1.06x) with a counting allocator in the probe, but a host cannot ask a document what it costs | week 28 (resource policy) |
-| `Document` cannot be constructed from an iterator of chunks | loading a large file still requires one contiguous `&str` | week 12 (long line loading) |
-| `chunk_text` cuts one byte early | the limit is checked at the current character, so ASCII chunks hold `MAX_CHUNK - 1` bytes and 64 KiB becomes 65 leaves with a 1-byte tail | week 12 (the constant is re-examined there) |
+| `Document` cannot be constructed from an iterator of chunks | loading a large file still requires one contiguous `&str` | still open: W12 measured the long-line baseline but added no loading API (ADR-0014 keeps the read boundary at three calls) |
+| `chunk_text` cuts one byte early | **closed in W12**: the cut is at the current character, so ASCII chunks hold the full 1024 bytes; 100 MiB needs 102400 chunks instead of 102501, and the W10 read probe was re-run | — |
 
 ## G10 - A delete never merges nodes back
 
@@ -325,6 +325,14 @@ with the most chunks, so the gain is measurable there), with
 `len.div_ceil(MAX_CHUNK)` as the reference the regression test asserts against.
 Keep option 2 as the fallback if that measurement shows coalescing alone does
 not converge.
+
+**Closed (W12).** `Node::coalesce` joins two leaves whose combined length fits
+`MAX_CHUNK` and two internal siblings whose combined child count fits
+`MAX_BRANCHING`; the single-child collapse is the last step of the same pass.
+Poking a 1-byte hole into every chunk of a 64 KiB rope now leaves one leaf at
+depth 2 instead of 64 leaves at depth 7. The header of `rope.rs` states the
+honest invariant and a test asserts that sibling subtrees may end at different
+depths.
 
 **Related, and must be written down with it:** the header of `rope.rs` claims
 "all leaves sit at the same depth", but collapsing a single-child internal node
@@ -392,10 +400,12 @@ it in at the end - defeats the point of an incremental store.
 **Recommendation.** Option 1, plus `TextStore::replace` so that a replacement is
 one operation in one place.
 
-**Decided (ADR-0012).** The contract and the debug assertion land in week 11
-with the conformance suite; `TextStore::replace` and its rope override land in
-week 12. Not implemented: `TextStore` has no `replace` and `apply_edit` still
-calls `delete` then `insert` with a comment holding them together.
+**Closed (W12).** `TextStore::replace` is part of the trait, with a default of
+delete + insert for hosts that cannot do better. `StringTextStore` uses one
+`replace_range`, the rope walks the tree once, and `Document::apply_edit` calls
+it instead of making two store calls. The conformance suite exercises `replace`
+at every valid endpoint of a Unicode sample, so "validated means infallible"
+now covers the whole edit pipeline.
 
 ## G13 - The edit path assumes a human writer
 
@@ -427,9 +437,12 @@ zero-dependency library and cannot be shared with the second writer; option 3 is
 what option 1 makes unnecessary for the token case without taking the decision
 away from the host.
 
-**Decided (ADR-0013).** Two insertions at one offset are ordered, not rejected
-(week 11); a stream is one batch per flush and the session is host state (week
-12). Not implemented.
+**Decided (ADR-0013); policy closed in W12.** Two insertions at one offset are
+ordered, not rejected (week 11). A stream is one batch per flush and the
+session is host state: `{ pending: Vec<TextEdit>, at: RevisionId }`, flushed on
+a deadline, a token budget, or before a read that must see the text. The core
+needs no session object and gained no API in W12. The adapter that would
+measure tokens/s does not exist yet, so that part of the claim is unmeasured.
 
 ## Summary
 
@@ -445,11 +458,11 @@ away from the host.
 | G6 error types not evolvable | week 10 | additive now | **closed**: `#[non_exhaustive]` in ADR-0011; `StaleRevision` was added without a breaking change |
 | G7 rope exported | week 10 | no, stays public | **decided**: public and Experimental (ADR-0011); the chunk model stays internal (ADR-0014) |
 | G8 no conformance suite | week 11 | no | **closed**: `tests/conformance.rs` runs one suite per backend |
-| G9 smaller gaps | as listed | mostly no | memory **measured** (rope costs 6%) |
-| G10 delete never merges nodes | week 12 | no | open, week 12 |
+| G9 smaller gaps | as listed | mostly no | memory **measured** (rope costs 6%); `chunk_text` fixed in W12; chunk loading still open |
+| G10 delete never merges nodes | week 12 | no | **closed**: sibling coalescing; the 64-byte / 64-leaf case is now one leaf |
 | G11 equality compares layout | week 11 | `Rope`'s `PartialEq` semantics | **closed**: `Rope` compares content, `Document::text_eq` added (ADR-0012 decision 7) |
-| G12 validated-means-infallible unwritten | week 11 contract, week 12 `replace` | no, additive `TextStore::replace` | **contract closed**: documented on the trait, asserted in `apply_edit`, tested per backend; `replace` is week 12 |
-| G13 the edit path assumes a human writer | week 11 ordering, week 12 flush | `OverlappingEdits` no longer covers insert vs insert | **ordering closed**: same-offset insertions read in batch order; the flush policy is week 12 |
+| G12 validated-means-infallible unwritten | week 11 contract, week 12 `replace` | no, additive `TextStore::replace` | **closed**: contract documented, asserted and tested per backend; `replace` implemented on both backends |
+| G13 the edit path assumes a human writer | week 11 ordering, week 12 flush | `OverlappingEdits` no longer covers insert vs insert | **closed**: ordering in code; flush is documented host policy, not a core API |
 
 The one item that was cheap now and expensive later was the **return type of
 `apply_edits`** (G2 + G3): it is the centre of the host-facing API, and every
@@ -459,8 +472,9 @@ carries the offset map - and leaves `apply_edits` untouched, so no host has to
 be migrated. ADR-0013 then moved both to week 11, because an asynchronous writer
 needs the guard before it needs the map, and both arrived in one signature.
 
-The remaining gaps all have a week: G10, G13's flush policy and the `replace`
-half of G12 in week 12; G5 in week 13; G9 items as listed.
+The remaining gaps all have a week: G5 and the LineIndex work in week 13; the
+other G9 items as listed. Week 12 closed G10, G12's `replace`, G13's flush
+policy and the `chunk_text` item of G9.
 
 ## Relation to the ADRs
 

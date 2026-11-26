@@ -51,6 +51,9 @@ pub trait TextStore {
     /// a transfer stop at a closed socket without materialising the rest of
     /// the range (ADR-0012 decision 5).
     ///
+    /// An empty range visits nothing on every backend: there are no pieces to
+    /// hand over. The default implementation and the rope agree on this (W12).
+    ///
     /// This is the read a viewport, a search scan or the line index should
     /// use: `text_in` allocates the whole range on a chunked backend, which
     /// is the one operation where a rope is much slower than a contiguous
@@ -65,7 +68,10 @@ pub trait TextStore {
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> TextResult<()> {
         let text = self.text_in(range)?;
-        let _ = visit(&text);
+
+        if !text.is_empty() {
+            let _ = visit(&text);
+        }
 
         Ok(())
     }
@@ -84,6 +90,18 @@ pub trait TextStore {
     /// Same contract as [`TextStore::insert`]: accepted endpoints mean the
     /// call succeeds.
     fn delete(&mut self, range: TextRange) -> TextResult<()>;
+
+    /// Replaces `range` with `text` as one operation.
+    ///
+    /// Same contract as [`TextStore::insert`]: accepted endpoints mean the
+    /// call succeeds. A backend should override the default, which performs a
+    /// delete followed by an insert, with a single traversal when it can: a
+    /// replacement is one edit, not two, and the edit pipeline depends on that
+    /// (ADR-0012 decision 6).
+    fn replace(&mut self, range: TextRange, text: &str) -> TextResult<()> {
+        self.delete(range)?;
+        self.insert(range.start, text)
+    }
 
     /// Whether `offset` sits on a UTF-8 character boundary.
     ///
@@ -160,6 +178,12 @@ impl TextStore for StringTextStore {
     fn delete(&mut self, range: TextRange) -> TextResult<()> {
         self.validate_range(range)?;
         self.text.replace_range(range.start.0..range.end.0, "");
+        Ok(())
+    }
+
+    fn replace(&mut self, range: TextRange, text: &str) -> TextResult<()> {
+        self.validate_range(range)?;
+        self.text.replace_range(range.start.0..range.end.0, text);
         Ok(())
     }
 

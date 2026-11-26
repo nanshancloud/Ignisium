@@ -1,8 +1,11 @@
 //! A simplified rope: the text as a tree of chunks.
 //!
-//! A B+ tree: the leaves hold the text (at most `MAX_CHUNK` bytes), the
-//! internal nodes hold children, and all leaves sit at the same depth. That
-//! is what keeps the tree logarithmic instead of degenerating into a list.
+//! A B+ tree: the leaves hold the text (at most `MAX_CHUNK` bytes) and the
+//! internal nodes hold children. The height at load time is an upper bound,
+//! not a promise that all leaves sit at the same depth: collapsing a
+//! single-child internal node leaves one branch shallower than its siblings
+//! (G10). `depth()` reports the maximum, and delete coalescing keeps the tree
+//! from accumulating one node per surviving byte.
 //!
 //! This is a prototype, its limits are listed in ADR-0009.
 
@@ -72,6 +75,58 @@ impl Node {
         Node::Internal { children, len }
     }
 
+    /// Joins neighbouring under-full siblings back together (G10).
+    ///
+    /// Nothing enforces a minimum size on insert, so a long editing session
+    /// tends towards one node per byte. One pass over the survivors restores
+    /// the shape: two leaves fit when together they stay within `MAX_CHUNK`,
+    /// two internal nodes when their child counts fit in one node. A single
+    /// child left after the pass is collapsed by the caller, which makes the
+    /// old "collapse" step the last step of the same pass.
+    fn coalesce(nodes: Vec<Node>) -> Vec<Node> {
+        let mut out: Vec<Node> = Vec::with_capacity(nodes.len());
+
+        for node in nodes {
+            let Some(last) = out.pop() else {
+                out.push(node);
+                continue;
+            };
+
+            match (last, node) {
+                (Node::Leaf { text: left }, Node::Leaf { text: right })
+                    if left.len() + right.len() <= MAX_CHUNK =>
+                {
+                    let mut merged = left;
+                    merged.push_str(&right);
+                    out.push(Node::Leaf { text: merged });
+                }
+                (
+                    Node::Internal {
+                        children: left,
+                        len: left_len,
+                    },
+                    Node::Internal {
+                        children: right,
+                        len: right_len,
+                    },
+                ) if left.len() + right.len() <= MAX_BRANCHING => {
+                    let mut children = left;
+                    children.extend(right);
+                    out.push(Node::Internal {
+                        children,
+                        len: left_len + right_len,
+                    });
+                }
+                (left, right) => {
+                    out.push(left);
+                    out.push(right);
+                }
+            }
+        }
+
+        out
+    }
+
     /// Builds a tree from leaves, all at the same depth.
     fn from_leaves(leaves: Vec<Node>) -> Option<Node> {
         match leaves.len() {
@@ -136,15 +191,15 @@ enum Inserted {
 fn chunk_text(text: &str) -> Vec<String> {
     let mut chunks: Vec<String> = Vec::new();
     let mut chunk_start = 0;
-    let mut last_boundary = 0;
 
     for (index, _) in text.char_indices() {
+        // `index` is a character boundary, so the next chunk starts on one
+        // too. Cutting at the *previous* boundary made every ASCII leaf one
+        // byte short and inflated the chunk count by 1% (G9, closed in W12).
         if index - chunk_start >= MAX_CHUNK {
-            chunks.push(text[chunk_start..last_boundary].to_string());
-            chunk_start = last_boundary;
+            chunks.push(text[chunk_start..index].to_string());
+            chunk_start = index;
         }
-
-        last_boundary = index;
     }
 
     if chunk_start < text.len() {
@@ -266,13 +321,103 @@ impl Node {
                     }
                 }
 
+                // Join the survivors first: a node left with a single child
+                // after that is the last step of the same pass (G10).
+                let kept = Node::coalesce(kept);
+
                 match kept.len() {
                     0 => (None, removed),
                     // A node left with a single child is a level without a
                     // branch. Collapsing it keeps the tree shallow instead of
                     // leaving empty levels behind after a large delete.
-                    1 => (kept.pop(), removed),
+                    1 => (kept.into_iter().next(), removed),
                     _ => (Some(Node::internal(kept)), removed),
+                }
+            }
+        }
+    }
+
+    /// Replaces `range` with `text` in one traversal, returning the nodes at
+    /// this level and the number of removed bytes.
+    ///
+    /// `text` is inserted into the first child the range touches, so a
+    /// replacement is a single walk of the tree rather than a delete followed
+    /// by an insert (ADR-0012 decision 6).
+    fn replace(self, range: TextRange, text: &str) -> (Vec<Node>, usize) {
+        match self {
+            Node::Leaf { text: leaf_text } => {
+                let from = range.start.0.min(leaf_text.len());
+                let to = range.end.0.min(leaf_text.len());
+                let removed = to - from;
+
+                let mut merged = String::with_capacity(leaf_text.len() - removed + text.len());
+                merged.push_str(&leaf_text[..from]);
+                merged.push_str(text);
+                merged.push_str(&leaf_text[to..]);
+
+                if merged.is_empty() {
+                    (Vec::new(), removed)
+                } else if merged.len() <= MAX_CHUNK {
+                    (vec![Node::Leaf { text: merged }], removed)
+                } else {
+                    (
+                        chunk_text(&merged)
+                            .into_iter()
+                            .map(|text| Node::Leaf { text })
+                            .collect(),
+                        removed,
+                    )
+                }
+            }
+            Node::Internal { children, .. } => {
+                let mut kept: Vec<Node> = Vec::with_capacity(children.len());
+                let mut start = 0;
+                let mut removed = 0;
+                let mut text_to_insert = Some(text);
+                let mut rest = children.into_iter();
+
+                while let Some(child) = rest.next() {
+                    let child_len = child.len();
+                    let child_start = start;
+
+                    if child_start >= range.end.0 {
+                        kept.push(child);
+                        kept.extend(rest);
+                        break;
+                    }
+
+                    start += child_len;
+
+                    if child_start + child_len <= range.start.0 {
+                        kept.push(child);
+                        continue;
+                    }
+
+                    let local = TextRange::new(
+                        TextOffset(range.start.0.saturating_sub(child_start).min(child_len)),
+                        TextOffset(range.end.0.saturating_sub(child_start).min(child_len)),
+                    );
+
+                    // The first child touched by the range carries the whole
+                    // replacement; the rest only lose their covered text.
+                    let insert = text_to_insert.take().unwrap_or("");
+                    let (pieces, removed_bytes) = child.replace(local, insert);
+                    removed += removed_bytes;
+                    kept.extend(pieces);
+                }
+
+                let mut kept = Node::coalesce(kept);
+
+                match kept.len() {
+                    0 => (Vec::new(), removed),
+                    1 => (kept, removed),
+                    n if n > MAX_BRANCHING => {
+                        let middle = n / 2;
+                        let right = kept.split_off(middle);
+
+                        (vec![Node::internal(kept), Node::internal(right)], removed)
+                    }
+                    _ => (vec![Node::internal(kept)], removed),
                 }
             }
         }
@@ -365,6 +510,49 @@ impl Node {
         }
     }
 }
+/// Walks the leaves of a tree in order, without materialising the text.
+struct LeafCursor<'a> {
+    stack: Vec<&'a Node>,
+    current: Option<&'a str>,
+}
+
+impl<'a> LeafCursor<'a> {
+    fn new(root: Option<&'a Node>) -> Self {
+        let mut cursor = Self {
+            stack: Vec::new(),
+            current: None,
+        };
+
+        if let Some(root) = root {
+            cursor.push(root);
+        }
+
+        cursor
+    }
+
+    fn push(&mut self, node: &'a Node) {
+        match node {
+            Node::Leaf { text } => self.current = Some(text),
+            Node::Internal { children, .. } => {
+                for child in children.iter().rev() {
+                    self.stack.push(child);
+                }
+            }
+        }
+    }
+
+    fn next_piece(&mut self) -> Option<&'a str> {
+        loop {
+            if let Some(piece) = self.current.take().filter(|piece| !piece.is_empty()) {
+                return Some(piece);
+            }
+
+            let node = self.stack.pop()?;
+            self.push(node);
+        }
+    }
+}
+
 /// A rope: the text as a tree of chunks.
 ///
 /// A prototype, its limits are documented in ADR-0009.
@@ -383,7 +571,7 @@ pub struct Rope {
 
 impl PartialEq for Rope {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.text() == other.text()
+        self.text_eq(other)
     }
 }
 
@@ -428,6 +616,47 @@ impl Rope {
         out
     }
 
+    /// Compares the characters of two ropes chunk by chunk, with no
+    /// allocation.
+    ///
+    /// Two ropes with the same text compare equal whatever their layouts are.
+    /// The old implementation materialised both texts, so a comparison could
+    /// double the memory of two large documents (W12).
+    pub fn text_eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+
+        let mut left = LeafCursor::new(self.root.as_ref());
+        let mut right = LeafCursor::new(other.root.as_ref());
+        let (mut a, mut b) = (left.next_piece(), right.next_piece());
+        let (mut ai, mut bi) = (0, 0);
+
+        loop {
+            match (a, b) {
+                (None, None) => return true,
+                (Some(x), Some(y)) => {
+                    if x.as_bytes()[ai] != y.as_bytes()[bi] {
+                        return false;
+                    }
+
+                    ai += 1;
+                    bi += 1;
+
+                    if ai == x.len() {
+                        a = left.next_piece();
+                        ai = 0;
+                    }
+                    if bi == y.len() {
+                        b = right.next_piece();
+                        bi = 0;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// A range of the text. Only the chunks the range touches are copied.
     ///
     /// An invalid range is a `TextError`, never a panic.
@@ -454,6 +683,12 @@ impl Rope {
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> TextResult<()> {
         validate_range(self.len, range, |offset| self.is_char_boundary(offset))?;
+
+        // An empty range has no pieces, on any backend (W12). The range is
+        // still validated above, so a bad empty range remains an error.
+        if range.is_empty() {
+            return Ok(());
+        }
 
         if let Some(root) = &self.root {
             let _ = root.visit_range(range, 0, visit);
@@ -514,6 +749,38 @@ impl Rope {
 
         self.root = new_root;
         self.len -= removed;
+
+        Ok(())
+    }
+
+    /// Replaces `range` with `text` in one traversal of the tree.
+    ///
+    /// An invalid range is a `TextError`, never a panic. An empty range is an
+    /// insert and an empty replacement is a delete, so those two cases reuse
+    /// their existing single-pass paths.
+    pub fn replace(&mut self, range: TextRange, text: &str) -> TextResult<()> {
+        validate_range(self.len, range, |offset| self.is_char_boundary(offset))?;
+
+        if range.is_empty() {
+            return self.insert(range.start, text);
+        }
+        if text.is_empty() {
+            return self.delete(range);
+        }
+
+        let root = match self.root.take() {
+            Some(root) => root,
+            None => return Ok(()),
+        };
+
+        let (nodes, removed) = root.replace(range, text);
+
+        self.root = match nodes.len() {
+            0 => None,
+            1 => nodes.into_iter().next(),
+            _ => Some(Node::internal(nodes)),
+        };
+        self.len = self.len - removed + text.len();
 
         Ok(())
     }
@@ -695,6 +962,10 @@ impl TextStore for RopeTextStore {
         self.rope.delete(range)
     }
 
+    fn replace(&mut self, range: TextRange, text: &str) -> TextResult<()> {
+        self.rope.replace(range, text)
+    }
+
     fn is_char_boundary(&self, offset: TextOffset) -> bool {
         self.rope.is_char_boundary(offset)
     }
@@ -780,6 +1051,42 @@ mod tests {
 
         assert_eq!(rope.text(), "Hello");
         assert_eq!(rope.len(), 5);
+    }
+
+    #[test]
+    fn a_replacement_spanning_chunks_keeps_the_text() {
+        let original = "a".repeat(8 * MAX_CHUNK);
+        let replacement = "b".repeat(3 * MAX_CHUNK);
+        let mut rope = Rope::from_text(&original);
+
+        rope.replace(
+            TextRange::new(TextOffset(MAX_CHUNK), TextOffset(7 * MAX_CHUNK)),
+            &replacement,
+        )
+        .unwrap();
+
+        let expected = format!(
+            "{}{}{}",
+            &original[..MAX_CHUNK],
+            replacement,
+            &original[7 * MAX_CHUNK..]
+        );
+
+        assert_eq!(rope.text(), expected);
+        assert_eq!(rope.len(), expected.len());
+        assert!(rope.longest_leaf() <= MAX_CHUNK);
+        assert!(rope.depth() <= 8, "depth was {}", rope.depth());
+    }
+
+    #[test]
+    fn replace_rejects_a_range_that_cuts_a_character() {
+        let mut rope = Rope::from_text("你好世界");
+
+        assert_eq!(
+            rope.replace(TextRange::new(TextOffset(1), TextOffset(4)), "X"),
+            Err(TextError::NotCharBoundary { offset: 1 })
+        );
+        assert_eq!(rope.text(), "你好世界");
     }
 
     #[test]
@@ -880,6 +1187,16 @@ mod tests {
         assert_eq!(rope.text().len(), 10_000);
         assert!(rope.leaf_count() > 1);
         assert!(rope.longest_leaf() <= MAX_CHUNK);
+    }
+
+    /// G9: the old cut used the previous character boundary and made ASCII
+    /// leaves one byte short, so 4 KiB needed five leaves and a 1-byte tail.
+    #[test]
+    fn ascii_chunks_use_the_full_limit() {
+        let rope = Rope::from_text(&"a".repeat(4 * MAX_CHUNK));
+
+        assert_eq!(rope.leaf_count(), 4);
+        assert_eq!(rope.longest_leaf(), MAX_CHUNK);
     }
 
     #[test]
@@ -1223,6 +1540,32 @@ mod tests {
         assert_eq!(spread, packed);
     }
 
+    /// The lockstep walk compares bytes across chunk boundaries, with no
+    /// intermediate string on either side (W12).
+    #[test]
+    fn lockstep_equality_handles_different_chunk_boundaries() {
+        let mut spread = Rope::new();
+        for _ in 0..1100 {
+            spread.insert(TextOffset(0), "a").unwrap();
+        }
+        let packed = Rope::from_text(&"a".repeat(1100));
+        assert!(spread.text_eq(&packed));
+
+        // Multi-byte characters cross chunk edges here; the comparison must
+        // stay byte-exact without slicing a character in half.
+        let mut unicode_spread = Rope::new();
+        for _ in 0..400 {
+            unicode_spread.insert(TextOffset(0), "中").unwrap();
+        }
+        let unicode_packed = Rope::from_text(&"中".repeat(400));
+        assert!(unicode_spread.text_eq(&unicode_packed));
+        assert!(!unicode_spread.text_eq(&packed));
+
+        let split = Rope::from_text("abc");
+        let joined = Rope::from_text("ab").concat(&Rope::from_text("c"));
+        assert!(split.text_eq(&joined));
+    }
+
     #[test]
     fn different_text_is_not_equal() {
         assert_ne!(Rope::from_text("abc"), Rope::from_text("abd"));
@@ -1270,6 +1613,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// G10: deleting most of every chunk used to leave 64 one-byte leaves and
+    /// seven levels to hold 64 bytes. Coalescing has to restore a shape that
+    /// matches the surviving text.
+    #[test]
+    fn poking_holes_does_not_leave_one_byte_per_leaf() {
+        let mut rope = Rope::from_text(&"a".repeat(64 * MAX_CHUNK));
+
+        for index in (0..64).rev() {
+            let start = index * MAX_CHUNK;
+
+            rope.delete(TextRange::new(
+                TextOffset(start),
+                TextOffset(start + MAX_CHUNK - 1),
+            ))
+            .unwrap();
+        }
+
+        assert_eq!(rope.len(), 64);
+        assert_eq!(rope.text(), "a".repeat(64));
+        assert!(rope.leaf_count() <= 2, "leaves: {}", rope.leaf_count());
+        assert!(rope.depth() <= 2, "depth: {}", rope.depth());
+    }
+
+    /// The header no longer promises equal leaf depths: collapsing a branch
+    /// with one child leaves that subtree shallower than its siblings.
+    #[test]
+    fn a_collapsed_branch_can_be_shallower_than_its_siblings() {
+        fn leaf_depths(node: &Node, depth: usize, out: &mut Vec<usize>) {
+            match node {
+                Node::Leaf { .. } => out.push(depth),
+                Node::Internal { children, .. } => {
+                    for child in children {
+                        leaf_depths(child, depth + 1, out);
+                    }
+                }
+            }
+        }
+
+        let mut rope = Rope::from_text(&"a".repeat(64 * MAX_CHUNK));
+        let loaded_depth = rope.depth();
+
+        // Leave one leaf in the left half while the right half keeps its full
+        // depth, so one branch has to collapse and the other does not.
+        rope.delete(TextRange::new(
+            TextOffset(MAX_CHUNK),
+            TextOffset(32 * MAX_CHUNK),
+        ))
+        .unwrap();
+
+        assert_eq!(rope.len(), 33 * MAX_CHUNK);
+        assert!(rope.depth() <= loaded_depth, "depth was {}", rope.depth());
+
+        let mut depths = Vec::new();
+        if let Some(root) = &rope.root {
+            leaf_depths(root, 0, &mut depths);
+        }
+
+        assert!(
+            depths.windows(2).any(|pair| pair[0] != pair[1]),
+            "expected leaves at different depths, got {depths:?}"
+        );
     }
 
     /// A delete has to keep the tree tight: a node left with one child is
