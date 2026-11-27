@@ -63,7 +63,11 @@ impl OffsetMap {
         let mut shift = 0isize;
 
         for (old, new_len) in parts {
-            let delta = (new_len as isize).saturating_sub(old.len() as isize);
+            // `usize -> isize` alone can wrap for values above `isize::MAX`.
+            // Compute in `i128` and clamp, so the shift saturates like every
+            // other arithmetic operation in this file (P1-7).
+            let delta = (new_len as i128 - old.len() as i128)
+                .clamp(isize::MIN as i128, isize::MAX as i128) as isize;
             let shift_before = shift;
 
             shift = shift.saturating_add(delta);

@@ -198,6 +198,15 @@ session, and every round trip currently pays O(n): 21.5 ms at 100 MiB on the
 string backend, 26.5 ms on the rope, for a copy that shares nothing. Pulled
 forward from week 18.
 
+**Closed (week 13).** `Node::Internal` children are `Arc<Node>` and
+`Rope::root` is an `Arc<Node>`. Cloning a `Document` copies the store's root
+pointer; an edit uses `Arc::unwrap_or_clone` at each level, so only the path
+from the root to the changed leaf is copied and untouched subtrees stay shared.
+Measured in `docs/benchmark/snapshots-week13.md`: a 100 MiB snapshot is below
+the timer's resolution on the rope and 25.6 ms on the string backend. Tests
+assert the shared root count and that an edit leaves the snapshot's text and
+pointer intact. `split_at`/`concat` still clone leaf text (teaching limits).
+
 ## G6 - The error types are not ready for evolution
 
 **Situation.** `TextError` is a plain enum, and `EditProblem` is a plain
@@ -446,7 +455,7 @@ measure tokens/s does not exist yet, so that part of the claim is unmeasured.
 
 ## Summary
 
-"State" is what the code does at the end of week 11, not what an ADR says.
+"State" is what the code does at the end of week 13, not what an ADR says.
 
 | Gap | Decision by | Changes an existing API | State |
 |---|---|---|---|
@@ -454,7 +463,7 @@ measure tokens/s does not exist yet, so that part of the claim is unmeasured.
 | G2 no revision guard | week 11 | no, additive `EditBatch` | **closed**: `EditBatch` / `apply_batch` / `StaleRevision` (ADR-0013 decision 1) |
 | G3 no offset map | week 11 | no, additive `AppliedEdits` | **closed**: `AppliedEdits` + `OffsetMap`, `O(log n)` per lookup |
 | G4 quadratic validation | week 11 | no | **closed**: normalized claims, sorted sweep; 32 ms → 246 µs at 10 000 edits (`docs/benchmark/edit-batch-week11.md`) |
-| G5 snapshot is a deep copy | week 13 | no (`Clone` semantics) | **decided**: shared nodes (ADR-0013), pulled forward from 18 to week 13 |
+| G5 snapshot is a deep copy | week 13 | no (`Clone` semantics) | **closed**: `Arc`-shared nodes and path-copy edits; 100 MiB snapshot below 1 µs (`docs/benchmark/snapshots-week13.md`) |
 | G6 error types not evolvable | week 10 | additive now | **closed**: `#[non_exhaustive]` in ADR-0011; `StaleRevision` was added without a breaking change |
 | G7 rope exported | week 10 | no, stays public | **decided**: public and Experimental (ADR-0011); the chunk model stays internal (ADR-0014) |
 | G8 no conformance suite | week 11 | no | **closed**: `tests/conformance.rs` runs one suite per backend |
@@ -472,9 +481,26 @@ carries the offset map - and leaves `apply_edits` untouched, so no host has to
 be migrated. ADR-0013 then moved both to week 11, because an asynchronous writer
 needs the guard before it needs the map, and both arrived in one signature.
 
-The remaining gaps all have a week: G5 and the LineIndex work in week 13; the
-other G9 items as listed. Week 12 closed G10, G12's `replace`, G13's flush
-policy and the `chunk_text` item of G9.
+Week 13 closed G5. The remaining gaps all have a week: the other G9 items as
+listed, and the LineIndex incremental update in week 14. Week 12 closed G10,
+G12's `replace`, G13's flush policy and the `chunk_text` item of G9.
+
+### Week 13 review follow-ups
+
+The week 13 scan found no host-triggerable panic. It closed P1-1 (a large
+`replace` could create an over-wide internal node), P1-2 (same-offset
+insertions in one batch were quadratic), P1-3 (`Document::text_eq`
+materialised both texts), P1-6 (multi-byte chunks could exceed `MAX_CHUNK`) and
+P1-7 (`OffsetMap` shifts could wrap on `usize` values above `isize::MAX`).
+Two items remain documented rather than fixed:
+
+- `Rope::insert` copies the whole inserted text once more through `chunk_text`;
+  `split_at`/`concat` still clone leaf text. Both are teaching-version costs
+  (ADR-0009) and are bounded by the operation's own text, not by the document.
+- A batch is all-or-nothing only while store calls after validation cannot
+  fail (P1-5). `TextStore::replace` reduced the number of calls per edit, but
+  the trait still cannot express a rollback; a future backend that can fail
+  after validation needs a transaction seam before it is accepted.
 
 ## Relation to the ADRs
 

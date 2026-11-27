@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use super::{TextStore, validate_offset, validate_range};
 use crate::error::TextResult;
@@ -23,13 +24,20 @@ const MAX_CHUNK: usize = 1024;
 const MAX_BRANCHING: usize = 8;
 
 /// One node of the rope.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Children are `Arc`-shared: cloning a rope clones the root pointer, and an
+/// edit copies only the path from the root to the changed leaf. That is what
+/// makes a snapshot O(1) instead of a deep copy (G5, ADR-0013).
+#[derive(Debug, Clone)]
 enum Node {
     /// A chunk of text.
     Leaf { text: String },
 
     /// A group of children, with the length of the text below them.
-    Internal { children: Vec<Node>, len: usize },
+    Internal {
+        children: Vec<Arc<Node>>,
+        len: usize,
+    },
 }
 
 impl Node {
@@ -45,7 +53,9 @@ impl Node {
     fn leaf_count(&self) -> usize {
         match self {
             Node::Leaf { .. } => 1,
-            Node::Internal { children, .. } => children.iter().map(Node::leaf_count).sum(),
+            Node::Internal { children, .. } => {
+                children.iter().map(|child| child.leaf_count()).sum()
+            }
         }
     }
 
@@ -54,7 +64,11 @@ impl Node {
         match self {
             Node::Leaf { .. } => 1,
             Node::Internal { children, .. } => {
-                1 + children.iter().map(Node::depth).max().unwrap_or(0)
+                1 + children
+                    .iter()
+                    .map(|child| child.depth())
+                    .max()
+                    .unwrap_or(0)
             }
         }
     }
@@ -64,13 +78,17 @@ impl Node {
     /// An internal node always has at least one child; an empty one would be
     /// a level without content. Every constructor goes through here, so the
     /// invariant is checked once, where it is created.
-    fn internal(children: Vec<Node>) -> Node {
+    fn internal(children: Vec<Arc<Node>>) -> Node {
         assert!(
             !children.is_empty(),
             "an internal node always has at least one child"
         );
+        debug_assert!(
+            children.len() <= MAX_BRANCHING,
+            "an internal node holds at most MAX_BRANCHING children"
+        );
 
-        let len = children.iter().map(Node::len).sum();
+        let len = children.iter().map(|child| child.len()).sum();
 
         Node::Internal { children, len }
     }
@@ -83,8 +101,8 @@ impl Node {
     /// two internal nodes when their child counts fit in one node. A single
     /// child left after the pass is collapsed by the caller, which makes the
     /// old "collapse" step the last step of the same pass.
-    fn coalesce(nodes: Vec<Node>) -> Vec<Node> {
-        let mut out: Vec<Node> = Vec::with_capacity(nodes.len());
+    fn coalesce(nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+        let mut out: Vec<Arc<Node>> = Vec::with_capacity(nodes.len());
 
         for node in nodes {
             let Some(last) = out.pop() else {
@@ -92,34 +110,27 @@ impl Node {
                 continue;
             };
 
-            match (last, node) {
+            match (&*last, &*node) {
                 (Node::Leaf { text: left }, Node::Leaf { text: right })
                     if left.len() + right.len() <= MAX_CHUNK =>
                 {
-                    let mut merged = left;
-                    merged.push_str(&right);
-                    out.push(Node::Leaf { text: merged });
+                    let mut merged = left.clone();
+                    merged.push_str(right);
+                    out.push(Arc::new(Node::Leaf { text: merged }));
                 }
                 (
+                    Node::Internal { children: left, .. },
                     Node::Internal {
-                        children: left,
-                        len: left_len,
-                    },
-                    Node::Internal {
-                        children: right,
-                        len: right_len,
+                        children: right, ..
                     },
                 ) if left.len() + right.len() <= MAX_BRANCHING => {
-                    let mut children = left;
-                    children.extend(right);
-                    out.push(Node::Internal {
-                        children,
-                        len: left_len + right_len,
-                    });
+                    let mut children = left.clone();
+                    children.extend(right.iter().cloned());
+                    out.push(Arc::new(Node::internal(children)));
                 }
-                (left, right) => {
-                    out.push(left);
-                    out.push(right);
+                _ => {
+                    out.push(last);
+                    out.push(node);
                 }
             }
         }
@@ -141,7 +152,7 @@ impl Node {
                 let left = Node::from_leaves(left).expect("the left half is not empty");
                 let right = Node::from_leaves(right).expect("the right half is not empty");
 
-                Some(Node::internal(vec![left, right]))
+                Some(Node::internal(vec![Arc::new(left), Arc::new(right)]))
             }
         }
     }
@@ -153,7 +164,7 @@ impl Node {
     /// `children` is never empty: see [`Node::internal`]. The assertion is a
     /// programming error check, not input validation - a host can never reach
     /// it, because `Rope` validates every offset before it looks at the tree.
-    fn locate(children: &[Node], offset: usize) -> (usize, usize) {
+    fn locate(children: &[Arc<Node>], offset: usize) -> (usize, usize) {
         assert!(
             !children.is_empty(),
             "an internal node always has at least one child"
@@ -180,30 +191,33 @@ impl Node {
 /// The result of inserting into a node.
 enum Inserted {
     /// The node still fits.
-    Fits(Node),
+    Fits(Arc<Node>),
 
     /// The node had to be split into several nodes of the same level.
-    Split(Vec<Node>),
+    Split(Vec<Arc<Node>>),
 }
 
 /// Splits text into chunks of at most `MAX_CHUNK` bytes, on character
 /// boundaries.
 fn chunk_text(text: &str) -> Vec<String> {
     let mut chunks: Vec<String> = Vec::new();
-    let mut chunk_start = 0;
+    let mut start = 0;
 
-    for (index, _) in text.char_indices() {
-        // `index` is a character boundary, so the next chunk starts on one
-        // too. Cutting at the *previous* boundary made every ASCII leaf one
-        // byte short and inflated the chunk count by 1% (G9, closed in W12).
-        if index - chunk_start >= MAX_CHUNK {
-            chunks.push(text[chunk_start..index].to_string());
-            chunk_start = index;
+    while start < text.len() {
+        // A byte budget, pulled back to the nearest character boundary. A
+        // 3-byte character can leave a chunk slightly under `MAX_CHUNK`, but
+        // never over it: the old cut landed on the first boundary past the
+        // limit and produced 1026-byte CJK leaves (P1-6).
+        let mut end = (start + MAX_CHUNK).min(text.len());
+
+        while !text.is_char_boundary(end) {
+            end -= 1;
         }
-    }
 
-    if chunk_start < text.len() {
-        chunks.push(text[chunk_start..].to_string());
+        debug_assert!(end > start, "MAX_CHUNK is larger than any character");
+
+        chunks.push(text[start..end].to_string());
+        start = end;
     }
 
     chunks
@@ -219,26 +233,26 @@ impl Node {
                 merged.push_str(&leaf_text[offset..]);
 
                 if merged.len() <= MAX_CHUNK {
-                    return Inserted::Fits(Node::Leaf { text: merged });
+                    return Inserted::Fits(Arc::new(Node::Leaf { text: merged }));
                 }
 
                 // The chunk is full: cut it into pieces that fit again.
-                let pieces: Vec<Node> = chunk_text(&merged)
+                let pieces: Vec<Arc<Node>> = chunk_text(&merged)
                     .into_iter()
-                    .map(|text| Node::Leaf { text })
+                    .map(|text| Arc::new(Node::Leaf { text }))
                     .collect();
 
                 Inserted::Split(pieces)
             }
             Node::Internal { mut children, .. } => {
                 let (index, local) = Node::locate(&children, offset);
-                let child = children.remove(index);
+                let child = Arc::unwrap_or_clone(children.remove(index));
 
                 match child.insert(local, text) {
                     Inserted::Fits(new_child) => {
                         children.insert(index, new_child);
 
-                        Inserted::Fits(Node::internal(children))
+                        Inserted::Fits(Arc::new(Node::internal(children)))
                     }
                     Inserted::Split(pieces) => {
                         for (offset, piece) in pieces.into_iter().enumerate() {
@@ -252,9 +266,12 @@ impl Node {
                             let middle = children.len() / 2;
                             let right = children.split_off(middle);
 
-                            Inserted::Split(vec![Node::internal(children), Node::internal(right)])
+                            Inserted::Split(vec![
+                                Arc::new(Node::internal(children)),
+                                Arc::new(Node::internal(right)),
+                            ])
                         } else {
-                            Inserted::Fits(Node::internal(children))
+                            Inserted::Fits(Arc::new(Node::internal(children)))
                         }
                     }
                 }
@@ -264,7 +281,7 @@ impl Node {
 
     /// Removes the text in `range`, in local coordinates. Returns the
     /// remaining node and the number of removed bytes.
-    fn delete(self, range: TextRange) -> (Option<Node>, usize) {
+    fn delete(self, range: TextRange) -> (Option<Arc<Node>>, usize) {
         match self {
             Node::Leaf { text } => {
                 let from = range.start.0.min(text.len());
@@ -279,11 +296,11 @@ impl Node {
                 if remaining.is_empty() {
                     (None, removed)
                 } else {
-                    (Some(Node::Leaf { text: remaining }), removed)
+                    (Some(Arc::new(Node::Leaf { text: remaining })), removed)
                 }
             }
             Node::Internal { children, .. } => {
-                let mut kept: Vec<Node> = Vec::with_capacity(children.len());
+                let mut kept: Vec<Arc<Node>> = Vec::with_capacity(children.len());
                 let mut start = 0;
                 let mut removed = 0;
                 let mut rest = children.into_iter();
@@ -313,7 +330,7 @@ impl Node {
                     let to = range.end.0.saturating_sub(child_start).min(child_len);
                     let local = TextRange::new(TextOffset(from), TextOffset(to));
 
-                    let (new_child, removed_bytes) = child.delete(local);
+                    let (new_child, removed_bytes) = Arc::unwrap_or_clone(child).delete(local);
                     removed += removed_bytes;
 
                     if let Some(new_child) = new_child {
@@ -331,7 +348,7 @@ impl Node {
                     // branch. Collapsing it keeps the tree shallow instead of
                     // leaving empty levels behind after a large delete.
                     1 => (kept.into_iter().next(), removed),
-                    _ => (Some(Node::internal(kept)), removed),
+                    _ => (Some(Arc::new(Node::internal(kept))), removed),
                 }
             }
         }
@@ -343,7 +360,7 @@ impl Node {
     /// `text` is inserted into the first child the range touches, so a
     /// replacement is a single walk of the tree rather than a delete followed
     /// by an insert (ADR-0012 decision 6).
-    fn replace(self, range: TextRange, text: &str) -> (Vec<Node>, usize) {
+    fn replace(self, range: TextRange, text: &str) -> (Vec<Arc<Node>>, usize) {
         match self {
             Node::Leaf { text: leaf_text } => {
                 let from = range.start.0.min(leaf_text.len());
@@ -358,19 +375,19 @@ impl Node {
                 if merged.is_empty() {
                     (Vec::new(), removed)
                 } else if merged.len() <= MAX_CHUNK {
-                    (vec![Node::Leaf { text: merged }], removed)
+                    (vec![Arc::new(Node::Leaf { text: merged })], removed)
                 } else {
                     (
                         chunk_text(&merged)
                             .into_iter()
-                            .map(|text| Node::Leaf { text })
+                            .map(|text| Arc::new(Node::Leaf { text }))
                             .collect(),
                         removed,
                     )
                 }
             }
             Node::Internal { children, .. } => {
-                let mut kept: Vec<Node> = Vec::with_capacity(children.len());
+                let mut kept: Vec<Arc<Node>> = Vec::with_capacity(children.len());
                 let mut start = 0;
                 let mut removed = 0;
                 let mut text_to_insert = Some(text);
@@ -401,7 +418,8 @@ impl Node {
                     // The first child touched by the range carries the whole
                     // replacement; the rest only lose their covered text.
                     let insert = text_to_insert.take().unwrap_or("");
-                    let (pieces, removed_bytes) = child.replace(local, insert);
+                    let (pieces, removed_bytes) =
+                        Arc::unwrap_or_clone(child).replace(local, insert);
                     removed += removed_bytes;
                     kept.extend(pieces);
                 }
@@ -415,9 +433,15 @@ impl Node {
                         let middle = n / 2;
                         let right = kept.split_off(middle);
 
-                        (vec![Node::internal(kept), Node::internal(right)], removed)
+                        (
+                            vec![
+                                Arc::new(Node::internal(kept)),
+                                Arc::new(Node::internal(right)),
+                            ],
+                            removed,
+                        )
                     }
-                    _ => (vec![Node::internal(kept)], removed),
+                    _ => (vec![Arc::new(Node::internal(kept))], removed),
                 }
             }
         }
@@ -481,7 +505,11 @@ impl Node {
                 // `locate` works on coordinates relative to the node, so the
                 // absolute offset has to be made relative first.
                 let (index, _) = Node::locate(children, offset - start);
-                let child_start = start + children[..index].iter().map(Node::len).sum::<usize>();
+                let child_start = start
+                    + children[..index]
+                        .iter()
+                        .map(|child| child.len())
+                        .sum::<usize>();
 
                 children[index].boundary_at(offset, child_start)
             }
@@ -504,9 +532,11 @@ impl Node {
     fn longest_leaf(&self) -> usize {
         match self {
             Node::Leaf { text } => text.len(),
-            Node::Internal { children, .. } => {
-                children.iter().map(Node::longest_leaf).max().unwrap_or(0)
-            }
+            Node::Internal { children, .. } => children
+                .iter()
+                .map(|child| child.longest_leaf())
+                .max()
+                .unwrap_or(0),
         }
     }
 }
@@ -535,7 +565,7 @@ impl<'a> LeafCursor<'a> {
             Node::Leaf { text } => self.current = Some(text),
             Node::Internal { children, .. } => {
                 for child in children.iter().rev() {
-                    self.stack.push(child);
+                    self.stack.push(child.as_ref());
                 }
             }
         }
@@ -565,7 +595,9 @@ impl<'a> LeafCursor<'a> {
 /// `longest_leaf` explicitly (ADR-0012 decision 7).
 #[derive(Debug, Clone, Default)]
 pub struct Rope {
-    root: Option<Node>,
+    /// A clone of a rope clones this pointer, not the tree. Editing a shared
+    /// tree copies only the path from the root to the changed leaf (G5).
+    root: Option<Arc<Node>>,
     len: usize,
 }
 
@@ -591,7 +623,7 @@ impl Rope {
             .collect();
 
         Self {
-            root: Node::from_leaves(leaves),
+            root: Node::from_leaves(leaves).map(Arc::new),
             len: text.len(),
         }
     }
@@ -627,8 +659,8 @@ impl Rope {
             return false;
         }
 
-        let mut left = LeafCursor::new(self.root.as_ref());
-        let mut right = LeafCursor::new(other.root.as_ref());
+        let mut left = LeafCursor::new(self.root.as_deref());
+        let mut right = LeafCursor::new(other.root.as_deref());
         let (mut a, mut b) = (left.next_piece(), right.next_piece());
         let (mut ai, mut bi) = (0, 0);
 
@@ -661,7 +693,9 @@ impl Rope {
     ///
     /// An invalid range is a `TextError`, never a panic.
     pub fn text_in(&self, range: TextRange) -> TextResult<String> {
-        let mut out = String::new();
+        // Reserve before walking: a whole-document read otherwise grows
+        // through a handful of reallocations (P1-4).
+        let mut out = String::with_capacity(range.len());
 
         self.for_each_in(range, &mut |piece| {
             out.push_str(piece);
@@ -745,7 +779,7 @@ impl Rope {
             None => return Ok(()),
         };
 
-        let (new_root, removed) = root.delete(range);
+        let (new_root, removed) = Arc::unwrap_or_clone(root).delete(range);
 
         self.root = new_root;
         self.len -= removed;
@@ -768,17 +802,34 @@ impl Rope {
             return self.delete(range);
         }
 
+        // A large replacement is inserted chunk by chunk after the delete.
+        // Walking the tree once would hand one parent every chunk of the
+        // replacement at the same time, producing an internal node with
+        // thousands of children and turning the next lookup into a linear
+        // scan (P1-1). Below one chunk the single walk is kept.
+        if text.len() > MAX_CHUNK {
+            self.delete(range)?;
+
+            let mut at = range.start.0;
+            for chunk in chunk_text(text) {
+                self.insert_chunk(at, &chunk);
+                at += chunk.len();
+            }
+
+            return Ok(());
+        }
+
         let root = match self.root.take() {
             Some(root) => root,
             None => return Ok(()),
         };
 
-        let (nodes, removed) = root.replace(range, text);
+        let (nodes, removed) = Arc::unwrap_or_clone(root).replace(range, text);
 
         self.root = match nodes.len() {
             0 => None,
             1 => nodes.into_iter().next(),
-            _ => Some(Node::internal(nodes)),
+            _ => Some(Arc::new(Node::internal(nodes))),
         };
         self.len = self.len - removed + text.len();
 
@@ -827,11 +878,11 @@ impl Rope {
 
         Ok((
             Rope {
-                root: Node::from_leaves(left),
+                root: Node::from_leaves(left).map(Arc::new),
                 len: split,
             },
             Rope {
-                root: Node::from_leaves(right),
+                root: Node::from_leaves(right).map(Arc::new),
                 len: self.len - split,
             },
         ))
@@ -884,18 +935,21 @@ impl Rope {
         let root = match self.root.take() {
             Some(root) => root,
             None => {
-                self.root = Some(Node::Leaf {
+                self.root = Some(Arc::new(Node::Leaf {
                     text: text.to_string(),
-                });
+                }));
                 self.len += text.len();
 
                 return;
             }
         };
 
-        self.root = Some(match root.insert(offset, text) {
+        // A shared root is copied once; an unshared one is edited in place.
+        let node = Arc::unwrap_or_clone(root);
+
+        self.root = Some(match node.insert(offset, text) {
             Inserted::Fits(node) => node,
-            Inserted::Split(nodes) => Node::internal(nodes),
+            Inserted::Split(nodes) => Arc::new(Node::internal(nodes)),
         });
         self.len += text.len();
     }
@@ -946,6 +1000,10 @@ impl TextStore for RopeTextStore {
         self.rope.text_in(range).map(Cow::Owned)
     }
 
+    fn text_eq(&self, other: &Self) -> bool {
+        self.rope.text_eq(&other.rope)
+    }
+
     fn for_each_in(
         &self,
         range: TextRange,
@@ -975,6 +1033,41 @@ mod tests {
     use super::*;
     use crate::error::TextError;
     use crate::text::StringTextStore;
+
+    /// G5: a snapshot is a pointer copy, not a deep copy. The clone shares the
+    /// root until one side is edited.
+    #[test]
+    fn cloning_a_rope_shares_its_nodes() {
+        let rope = Rope::from_text(&"a".repeat(100 * MAX_CHUNK));
+        let copy = rope.clone();
+
+        assert_eq!(copy, rope);
+        assert_eq!(copy.leaf_count(), rope.leaf_count());
+
+        let root = rope.root.as_ref().expect("a non-empty rope has a root");
+
+        assert_eq!(Arc::strong_count(root), 2);
+    }
+
+    /// G5: editing a shared rope copies only the path to the changed leaf; the
+    /// snapshot keeps the text it was taken from.
+    #[test]
+    fn editing_a_clone_leaves_the_snapshot_alone() {
+        let mut live = Rope::from_text(&"a".repeat(10 * MAX_CHUNK));
+        let snapshot = live.clone();
+        let shared_root = live.root.clone().expect("a non-empty rope has a root");
+
+        live.insert(TextOffset(0), "X").unwrap();
+
+        assert_eq!(snapshot.text(), "a".repeat(10 * MAX_CHUNK));
+        assert!(live.text().starts_with('X'));
+        assert!(!Arc::ptr_eq(
+            &shared_root,
+            live.root.as_ref().expect("still non-empty")
+        ));
+        // The snapshot and the saved pointer still share the old root.
+        assert_eq!(Arc::strong_count(&shared_root), 2);
+    }
 
     /// A deterministic pseudo random number generator, so that a failure can
     /// be reproduced.
@@ -1076,6 +1169,42 @@ mod tests {
         assert_eq!(rope.len(), expected.len());
         assert!(rope.longest_leaf() <= MAX_CHUNK);
         assert!(rope.depth() <= 8, "depth was {}", rope.depth());
+    }
+
+    fn assert_branching(node: &Node) {
+        match node {
+            Node::Leaf { .. } => {}
+            Node::Internal { children, .. } => {
+                assert!(
+                    children.len() <= MAX_BRANCHING,
+                    "internal node has {} children",
+                    children.len()
+                );
+
+                for child in children {
+                    assert_branching(child);
+                }
+            }
+        }
+    }
+
+    /// P1-1: replacing a small document with a large text must not collapse
+    /// the tree into one wide root. The replacement is inserted chunk by
+    /// chunk, so the tree stays logarithmic.
+    #[test]
+    fn replacing_a_small_document_with_large_text_keeps_the_tree_bounded() {
+        let mut rope = Rope::from_text("abc");
+        let replacement = "x".repeat(1024 * MAX_CHUNK);
+
+        rope.replace(TextRange::new(TextOffset(1), TextOffset(2)), &replacement)
+            .unwrap();
+
+        assert_eq!(rope.len(), 1 + replacement.len() + 1);
+        assert!(rope.depth() > 2, "depth was {}", rope.depth());
+
+        if let Some(root) = &rope.root {
+            assert_branching(root);
+        }
     }
 
     #[test]
@@ -1197,6 +1326,20 @@ mod tests {
 
         assert_eq!(rope.leaf_count(), 4);
         assert_eq!(rope.longest_leaf(), MAX_CHUNK);
+    }
+
+    /// The cut is pulled back to a character boundary, so a 3-byte character
+    /// cannot push a leaf past the limit (P1-6).
+    #[test]
+    fn multibyte_chunks_never_exceed_the_limit() {
+        let rope = Rope::from_text(&"中".repeat(2 * MAX_CHUNK));
+
+        assert_eq!(rope.len(), 6 * MAX_CHUNK);
+        assert!(
+            rope.longest_leaf() <= MAX_CHUNK,
+            "longest leaf was {}",
+            rope.longest_leaf()
+        );
     }
 
     #[test]

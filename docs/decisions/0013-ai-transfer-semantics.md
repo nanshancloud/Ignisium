@@ -9,7 +9,9 @@ Decision 3 (one batch per flush, session in the host) was recorded as host
 policy in week 12; it adds no core API, and the adapter that would measure
 tokens/s does not exist yet. Decision 6 is supported by the week 12 long-line
 measurements (`docs/benchmark/long-line-week12.md`). Decision 5 (shared nodes)
-is week 13.
+**is implemented in week 13**: rope nodes are `Arc`-shared, a snapshot is a
+pointer copy under the timer's resolution at 100 MiB, and an edit copies only
+the changed path (`docs/benchmark/snapshots-week13.md`).
 
 Where the decisions live now:
 

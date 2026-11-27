@@ -121,7 +121,9 @@ impl<S: TextStore> Document<S> {
     /// change anything" ask. It is not the same as `==`, which compares the
     /// whole state (ADR-0012 decision 7).
     pub fn text_eq(&self, other: &Self) -> bool {
-        self.store.text() == other.store.text()
+        // The backend decides how to compare: the rope walks its chunks, so
+        // two 100 MiB documents do not materialise 200 MiB to answer this.
+        self.store.text_eq(&other.store)
     }
 
     /// Length of the text in UTF-8 bytes.
@@ -1201,6 +1203,23 @@ mod tests {
     }
 
     // -- same-offset insertions -------------------------------------------
+
+    /// P1-2: same-offset insertions do not conflict, and the conflict scan
+    /// must not compare every pair of them. The correctness half of that
+    /// promise is here; `benches/edit_batch.rs` holds the timing.
+    #[test]
+    fn a_thousand_insertions_at_one_offset_do_not_conflict() {
+        let mut document = Document::from_text("abc");
+        let edits: Vec<TextEdit> = (0..1_000)
+            .map(|_| TextEdit::insert(TextOffset(1), "x"))
+            .collect();
+
+        assert!(document.edit_problems(&edits).is_empty());
+        document.apply_edits(&edits).unwrap();
+
+        assert_eq!(document.len(), 3 + 1_000);
+        assert_eq!(document.text(), format!("a{}bc", "x".repeat(1_000)));
+    }
 
     #[test]
     fn two_insertions_at_one_offset_read_in_batch_order() {

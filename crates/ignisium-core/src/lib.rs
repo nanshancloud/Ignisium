@@ -6,6 +6,7 @@
 mod document;
 mod edit;
 mod error;
+mod line_index;
 mod metadata;
 mod offset_map;
 mod revision;
@@ -14,6 +15,7 @@ mod text;
 pub use document::Document;
 pub use edit::{AppliedEdits, EditBatch, EditProblem, TextEdit};
 pub use error::{TextError, TextResult};
+pub use line_index::{LineIndex, LineNumber};
 pub use metadata::DocumentMetadata;
 pub use offset_map::OffsetMap;
 pub use revision::RevisionId;

@@ -33,6 +33,18 @@ pub trait TextStore {
     /// should use [`TextStore::text_in`].
     fn text(&self) -> Cow<'_, str>;
 
+    /// Whether `other` holds the same text.
+    ///
+    /// The default materialises both texts. A chunked backend overrides this
+    /// and compares chunk by chunk, so a dirty check on a large document does
+    /// not double its memory (P1-3, week 13).
+    fn text_eq(&self, other: &Self) -> bool
+    where
+        Self: Sized,
+    {
+        self.text() == other.text()
+    }
+
     /// A range of the text, `[start, end)`.
     ///
     /// An invalid range is a `TextError`, never a panic.

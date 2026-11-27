@@ -8,6 +8,10 @@ Implements the rope prototype of week 9, the second implementation of
 `TextStore`. Follows ADR-0007 (the rope is the next backend) and ADR-0008 (the
 trait it is implemented against).
 
+Updated in week 13: nodes are `Arc`-shared, so `Clone` is a pointer copy and an
+edit copies only the changed path (G5, ADR-0013). The teaching limits on
+`split_at` and `concat` still stand: both still clone leaf text.
+
 ## Context
 
 Week 8 selected the rope as the next storage backend and week 9 reshaped

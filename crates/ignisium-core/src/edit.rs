@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::error::TextError;
@@ -233,7 +234,12 @@ pub(crate) fn conflicts(effective: &[&Effective<'_>]) -> Vec<EditProblem> {
         (claim.start.0, claim.end.0, position)
     });
 
-    let mut active: Vec<usize> = Vec::new();
+    // Ranges and insertions are tracked separately: two insertions never
+    // conflict, so an insertion does not have to be compared with the ones
+    // already seen. That keeps 10 000 same-offset insertions linear instead of
+    // quadratic (P1-2), which matters for a token stream flushed as one batch.
+    let mut active_ranges: Vec<usize> = Vec::new();
+    let mut active_inserts: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut problems = Vec::new();
 
     for &position in &order {
@@ -242,15 +248,14 @@ pub(crate) fn conflicts(effective: &[&Effective<'_>]) -> Vec<EditProblem> {
 
         // Claims sorted by start: one still in the window is one that reaches
         // past the current start, i.e. the only kind that can intersect it.
-        active.retain(|&other| effective[other].claim().end.0 > claim.start.0);
+        active_ranges.retain(|&other| effective[other].claim().end.0 > claim.start.0);
 
-        for &other in &active {
+        // Insertions behind the current start are left in the map: the query
+        // below only reads the current claim window, so they cannot be
+        // reported, and pruning them would cost a pass per edit.
+
+        let report = |other: usize, problems: &mut Vec<EditProblem>| {
             let other_edit = effective[other];
-
-            if current.is_insertion() && other_edit.is_insertion() {
-                continue;
-            }
-
             let (first, second) = if current.index() < other_edit.index() {
                 (current.index(), other_edit.index())
             } else {
@@ -261,9 +266,29 @@ pub(crate) fn conflicts(effective: &[&Effective<'_>]) -> Vec<EditProblem> {
                 index: second,
                 error: TextError::OverlappingEdits { first, second },
             });
+        };
+
+        for &other in &active_ranges {
+            report(other, &mut problems);
         }
 
-        active.push(position);
+        if current.is_insertion() {
+            // Same-offset insertions are ordered by apply, not reported.
+            active_inserts
+                .entry(claim.start.0)
+                .or_default()
+                .push(position);
+        } else {
+            // An insertion intersects a range when its position falls inside
+            // the claimed range.
+            for (_, positions) in active_inserts.range(claim.start.0..claim.end.0) {
+                for &other in positions {
+                    report(other, &mut problems);
+                }
+            }
+
+            active_ranges.push(position);
+        }
     }
 
     // Within one index the conflicts are ordered by `first`, which is the order

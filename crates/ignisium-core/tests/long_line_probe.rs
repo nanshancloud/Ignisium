@@ -16,7 +16,9 @@ use std::hint::black_box;
 use std::ops::ControlFlow;
 use std::time::Instant;
 
-use ignisium_core::{Document, RopeTextStore, StringTextStore, TextOffset, TextRange, TextStore};
+use ignisium_core::{
+    Document, LineIndex, RopeTextStore, StringTextStore, TextOffset, TextRange, TextStore,
+};
 
 const MIB: usize = 1024 * 1024;
 
@@ -60,7 +62,7 @@ fn chunk_summary<S: TextStore>(document: &Document<S>) -> (usize, usize) {
     (pieces, longest)
 }
 
-fn probe<S: TextStore>(backend: &str, text: &str, load: fn(&str) -> S) {
+fn probe<S: TextStore + Clone>(backend: &str, text: &str, load: fn(&str) -> S) {
     let size = text.len();
     let middle = size / 2;
     let viewport = TextRange::new(TextOffset(middle), TextOffset(middle + 64 * 1024));
@@ -71,6 +73,20 @@ fn probe<S: TextStore>(backend: &str, text: &str, load: fn(&str) -> S) {
     let (pieces, longest) = chunk_summary(&document);
     println!("    pieces          {pieces:>10}");
     println!("    longest piece   {longest:>10}");
+
+    let document = Document::from_store(load(text));
+    measure("clone", || {
+        let copy = document.clone();
+        black_box(copy.len());
+    });
+
+    // A single line has no useful line lookup, but the build still has to scan
+    // every byte. That is the cost incremental indexing removes in week 14.
+    let document = Document::from_store(load(text));
+    measure("line_index", || {
+        let index = LineIndex::from_store(document.store());
+        black_box(index.line_count());
+    });
 
     let mut document = Document::from_store(load(text));
     measure("append", || {
