@@ -8,9 +8,9 @@ the host. It aims at a small stable API that can evolve for years.
 
 ## Status
 
-Early development. Weeks 1 to 13 of the development plan are done: a document
-model, two storage backends, an edit pipeline, a long-line baseline, line
-indexing and O(1) snapshots on the rope.
+Early development. Weeks 1 to 14 of the development plan are done: a document
+model, two storage backends, an edit pipeline, a long-line baseline, incremental
+line indexing and O(1) snapshots on the rope.
 
 ```text
 Document<S> ──► TextStore ──► StringTextStore ──► String
@@ -28,12 +28,12 @@ Document<S> ──► TextStore ──► StringTextStore ──► String
 | Backends | `StringTextStore` (default) and `RopeTextStore` (opt-in, experimental) |
 | Replacements | `TextStore::replace`: one store call per edit, one tree walk on the rope |
 | Long lines | 10/100 MiB baseline; zero-copy `for_each_in` viewports; sibling coalescing after deletes |
-| Line indexing | `LineIndex`: byte offset to line and back, zero-materialisation build, CRLF-aware |
+| Line indexing | `LineIndex`: byte offset to line and back, zero-materialisation build, incremental `apply_edit` |
 | Snapshots | `RopeTextStore` clones share nodes; an edit copies only the changed path |
 | Tests | one conformance suite runs against every backend |
 
-Missing: incremental line indexing, selection, undo, search, styling, layout,
-rendering and the platform layer.
+Missing: selection, undo, search, styling, layout, rendering and the platform
+layer.
 
 ## Example
 
@@ -80,6 +80,7 @@ ADR-0014).
 | [`docs/benchmark/`](docs/benchmark) | measured results and the requirements behind them |
 | [`docs/benchmark/long-line-week12.md`](docs/benchmark/long-line-week12.md) | 10/100 MiB single-line baseline and the chunk-size decision |
 | [`docs/benchmark/snapshots-week13.md`](docs/benchmark/snapshots-week13.md) | O(1) snapshots and the line-index build cost |
+| [`docs/benchmark/incremental-index-week14.md`](docs/benchmark/incremental-index-week14.md) | incremental index update vs full rebuild |
 
 ## Development
 

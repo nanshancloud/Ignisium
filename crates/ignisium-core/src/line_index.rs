@@ -10,6 +10,7 @@
 
 use std::ops::ControlFlow;
 
+use crate::error::{TextError, TextResult};
 use crate::text::TextStore;
 use crate::{TextOffset, TextRange};
 
@@ -101,6 +102,110 @@ impl LineIndex {
         let index = self.starts.partition_point(|&start| start <= offset.0);
 
         Some(LineNumber(index - 1))
+    }
+
+    /// Updates the index for one edit without reading the text.
+    ///
+    /// `range` and `replacement` are the same values the edit pipeline passed
+    /// to the store. Byte offsets and character boundaries must already have
+    /// been validated there: an index has no text to check them against, so
+    /// this checks only that the range is ordered and inside the text.
+    ///
+    /// Only `replacement` is scanned. The lines the edit touches are rebuilt
+    /// from the offsets already in the index, and the offsets behind the edit
+    /// are shifted by the length difference. Editing a 100 MiB single line
+    /// therefore costs the length of the inserted text, not the length of the
+    /// document (ADR-0015).
+    ///
+    /// A `\r\n` pair split across the edit boundary is treated as two breaks
+    /// (`\r` belongs to the text before the edit); a full rebuild resolves
+    /// that case exactly if a host needs to be strict about it.
+    pub fn apply_edit(&mut self, range: TextRange, replacement: &str) -> TextResult<()> {
+        if range.start.0 > range.end.0 {
+            return Err(TextError::InvalidRange {
+                start: range.start.0,
+                end: range.end.0,
+            });
+        }
+
+        if range.end.0 > self.len {
+            return Err(TextError::OffsetOutOfRange {
+                offset: range.end.0,
+                len: self.len,
+            });
+        }
+
+        let start = range.start.0;
+        let end = range.end.0;
+        let inserted = replacement.len();
+        let delta = (inserted as i128 - (end - start) as i128)
+            .clamp(isize::MIN as i128, isize::MAX as i128) as isize;
+
+        // The lines that contain the two endpoints are the only ones whose
+        // structure can change: every break between them is inside the edit.
+        let first = self
+            .line_of_offset(TextOffset(start))
+            .expect("start was checked above")
+            .0;
+        let last = self
+            .line_of_offset(TextOffset(end))
+            .expect("end was checked above")
+            .0;
+
+        let breaks = replacement.bytes().filter(|&byte| byte == b'\n').count();
+        let mut starts = Vec::with_capacity(first + 1 + breaks + self.starts.len() - last - 1);
+        let mut ends = Vec::with_capacity(starts.capacity());
+
+        starts.extend_from_slice(&self.starts[..=first]);
+        ends.extend_from_slice(&self.ends[..first]);
+
+        let bytes = replacement.as_bytes();
+        let mut index = 0;
+
+        while index < bytes.len() {
+            if bytes[index] == b'\n' {
+                let break_len = if index >= 1 && bytes[index - 1] == b'\r' {
+                    2
+                } else {
+                    1
+                };
+
+                ends.push(start + index + 1 - break_len);
+                index += 1;
+
+                if index < bytes.len() {
+                    starts.push(start + index);
+                }
+            } else {
+                index += 1;
+            }
+        }
+
+        // A trailing break leaves an empty last line (ADR-0015).
+        if bytes.last() == Some(&b'\n') {
+            starts.push(start + inserted);
+        }
+
+        // The last touched line keeps its old end, shifted; its start came
+        // from the prefix above or from a break in the replacement.
+        ends.push(self.ends[last].saturating_add_signed(delta));
+
+        starts.extend(
+            self.starts[last + 1..]
+                .iter()
+                .map(|&offset| offset.saturating_add_signed(delta)),
+        );
+        ends.extend(
+            self.ends[last + 1..]
+                .iter()
+                .map(|&offset| offset.saturating_add_signed(delta)),
+        );
+
+        self.starts = starts;
+        self.ends = ends;
+        self.len = self.len.saturating_add_signed(delta);
+
+        Ok(())
     }
 
     /// One scan over the text, shared by the borrowed and backend constructors.
@@ -260,5 +365,139 @@ mod tests {
         assert_eq!(index.line_count(), 2);
         assert_eq!(line(&index, 0), Some((0, 1023)));
         assert_eq!(line(&index, 1), Some((1025, 1029)));
+    }
+
+    fn edit_range(start: usize, end: usize) -> TextRange {
+        TextRange::new(TextOffset(start), TextOffset(end))
+    }
+
+    fn edit_text(text: &str, range: TextRange, replacement: &str) -> String {
+        let mut out = text.to_string();
+        out.replace_range(range.start.0..range.end.0, replacement);
+        out
+    }
+
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+
+        *state >> 33
+    }
+
+    fn random_boundary(text: &str, state: &mut u64) -> usize {
+        let mut offset = (next_random(state) as usize) % (text.len() + 1);
+
+        while offset > 0 && !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+
+        offset
+    }
+
+    #[test]
+    fn incremental_edits_match_a_full_rebuild() {
+        let original = "abc\ndef\nghi\njkl";
+
+        // Insertion, break replacement, cross-line delete, multi-line insert,
+        // whole-text delete, and a trailing break.
+        for (range, replacement) in [
+            (edit_range(3, 3), "X"),
+            (edit_range(3, 4), "X"),
+            (edit_range(2, 6), ""),
+            (edit_range(0, 3), "one\ntwo\n"),
+            (edit_range(7, 8), "\n"),
+            (edit_range(12, 15), "z"),
+            (edit_range(0, 15), ""),
+            (edit_range(15, 15), "\n"),
+        ] {
+            let mut index = LineIndex::new(original);
+
+            index.apply_edit(range, replacement).unwrap();
+
+            let expected = edit_text(original, range, replacement);
+            assert_eq!(
+                index,
+                LineIndex::new(&expected),
+                "edit {range:?} with {replacement:?}"
+            );
+        }
+    }
+
+    /// The index is compared against a full rebuild after every step, so a
+    /// wrong line count or a stale offset fails on the edit that caused it.
+    #[test]
+    fn a_random_edit_sequence_matches_full_rebuilds() {
+        let mut text = String::from("alpha\nbeta\ngamma\n");
+        let mut index = LineIndex::new(&text);
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let choices = ["", "x", "\n", "y\n", "zz", "a\nb\n"];
+
+        for step in 0..500 {
+            let start = random_boundary(&text, &mut state);
+            let end = random_boundary(&text, &mut state).max(start);
+            let replacement = choices[(next_random(&mut state) as usize) % choices.len()];
+            let range = edit_range(start, end);
+
+            index.apply_edit(range, replacement).unwrap();
+            text.replace_range(start..end, replacement);
+
+            assert_eq!(
+                index,
+                LineIndex::new(&text),
+                "step {step}, edit {range:?}, inserted {replacement:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_edits_keep_crlf_when_the_pair_is_inside_the_edit() {
+        let original = "a\r\nb\r\nc";
+
+        for (range, replacement) in [
+            (edit_range(0, 3), "q\n"),
+            (edit_range(3, 6), "x\r\n"),
+            (edit_range(1, 1), "Z"),
+        ] {
+            let mut index = LineIndex::new(original);
+
+            index.apply_edit(range, replacement).unwrap();
+
+            assert_eq!(
+                index,
+                LineIndex::new(&edit_text(original, range, replacement)),
+                "edit {range:?} with {replacement:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_edits_reject_bad_offsets_without_changing_the_index() {
+        let mut index = LineIndex::new("abc");
+
+        assert_eq!(
+            index.apply_edit(edit_range(2, 1), "x"),
+            Err(TextError::InvalidRange { start: 2, end: 1 })
+        );
+        assert!(matches!(
+            index.apply_edit(edit_range(0, 4), "x"),
+            Err(TextError::OffsetOutOfRange { .. })
+        ));
+        assert_eq!(index, LineIndex::new("abc"));
+    }
+
+    /// A single line has one entry in the index, so the update cannot depend
+    /// on the length of the text: no byte of the 1 MiB line is read here.
+    #[test]
+    fn editing_a_large_single_line_does_not_scan_it() {
+        let text = "a".repeat(1024 * 1024);
+        let mut index = LineIndex::new(&text);
+
+        index
+            .apply_edit(edit_range(512 * 1024, 512 * 1024), "X")
+            .unwrap();
+
+        assert_eq!(index.len_bytes(), text.len() + 1);
+        assert_eq!(index.line_count(), 1);
     }
 }

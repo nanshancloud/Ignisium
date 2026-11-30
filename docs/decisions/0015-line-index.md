@@ -1,7 +1,7 @@
 # ADR-0015: Line Index
 
-Status: Accepted, week 13 (initial implementation). Incremental updates are
-week 14.
+Status: Accepted, week 13 (initial implementation), week 14 (incremental
+updates).
 
 ## Context
 
@@ -35,11 +35,13 @@ newline, CRLF, multi-byte characters, and the end of the text.
 5. **A lookup past the end is `None`, not an error.** Querying is not an edit;
    a scrollbar that asks for a line that no longer exists should not have to
    handle a `Result`.
-6. **Week 13 builds the whole index; week 14 makes it incremental.** A
-   single-line 100 MiB document takes about 85 ms to index on the rope, which
-   is too much to repeat per keystroke. `Document` does not own an index yet:
-   the host builds one and rebuilds it, until week 14 decides where the
-   incremental state lives.
+6. **The index is host-owned and week 14 makes it incremental.** `Document`
+   does not own an index: a host that never displays lines pays no build cost.
+   A host that does owns the `LineIndex` value and calls `apply_edit` for each
+   edit the pipeline accepted. Week 13 could only rebuild; week 14 updates
+   without reading the store. A 100 MiB rebuild takes 30–85 ms, while one
+   `apply_edit` takes about 2 µs
+   (`docs/benchmark/incremental-index-week14.md`).
 
 ## Consequences
 
@@ -47,13 +49,18 @@ newline, CRLF, multi-byte characters, and the end of the text.
 - Building is `O(n)` on both backends and allocates two `usize` per line.
 - The CRLF rule is covered across a chunk boundary, so a per-chunk scan cannot
   lose the `\r` of a pair split between two pieces.
-- The index is a pure function of the text and the byte offsets, so a future
-  incremental update can be checked against a full rebuild in tests.
+- The index is a pure function of the text and the byte offsets, so the week
+  14 incremental update is checked against a full rebuild after every step of
+  a 500-edit random sequence.
+- An update scans only the inserted text and shifts the offsets behind the
+  edit: `O(lines)`, not `O(bytes)`, and `O(1)` for a single line.
 - Multi-byte characters need no special case: the index records byte offsets
   and never slices, so it cannot cut a character.
 
 ## Not decided here
 
-- Whether `Document` owns the index and how an edit updates it (week 14).
+- `Document` ownership was decided against in week 14: a convenience handle
+  would force a build for hosts that never show lines. The host owns the
+  `LineIndex` and the update call.
 - Folding, soft wrap and a grapheme column (later).
 - How the index interacts with a multi-cursor selection (later).

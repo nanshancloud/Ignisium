@@ -88,6 +88,13 @@ fn probe<S: TextStore + Clone>(backend: &str, text: &str, load: fn(&str) -> S) {
         black_box(index.line_count());
     });
 
+    let mut index = LineIndex::from_store(document.store());
+    measure("line_index_edit", || {
+        let at = TextOffset(middle);
+        index.apply_edit(TextRange::new(at, at), "x").unwrap();
+        black_box(index.line_count());
+    });
+
     let mut document = Document::from_store(load(text));
     measure("append", || {
         document.insert(TextOffset(size), "x").unwrap();
