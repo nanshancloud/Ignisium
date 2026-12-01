@@ -492,7 +492,11 @@ The week 13 scan found no host-triggerable panic. It closed P1-1 (a large
 insertions in one batch were quadratic), P1-3 (`Document::text_eq`
 materialised both texts), P1-6 (multi-byte chunks could exceed `MAX_CHUNK`) and
 P1-7 (`OffsetMap` shifts could wrap on `usize` values above `isize::MAX`).
-Two items remain documented rather than fixed:
+The P1-1 fix changes a documented semantic: a replacement larger than one
+chunk is deleted then inserted chunk by chunk, not walked once (recorded in
+ADR-0012 decision 6). The P1-7 clamp now also covers `LineIndex::apply_edit`,
+which shifts offsets the same way. Two items remain documented rather than
+fixed:
 
 - `Rope::insert` copies the whole inserted text once more through `chunk_text`;
   `split_at`/`concat` still clone leaf text. Both are teaching-version costs
@@ -501,6 +505,26 @@ Two items remain documented rather than fixed:
   fail (P1-5). `TextStore::replace` reduced the number of calls per edit, but
   the trait still cannot express a rollback; a future backend that can fail
   after validation needs a transaction seam before it is accepted.
+
+### Week 14 review follow-ups
+
+A scan against the design documents found three P0 gaps that were in the code
+but not in any ADR, now closed:
+
+- `LineIndex::from_store` swallowed a backend error on a `debug_assert`; it
+  now returns `TextResult<Self>` (ADR-0015 decision 4, ADR-0014 decision 4).
+- Nothing told a host in what order to update a host-owned index after a
+  batch; `LineIndex::apply_edits(&[TextEdit])` now applies the same normalized,
+  back-to-front order as `apply_batch`, removing the ordering from the host's
+  responsibility (ADR-0015 decision 6).
+- The large-replacement path was not exercised by conformance;
+  `a_large_replacement_agrees_across_backends` now covers it (G12).
+
+Three P1 document gaps were also written back: `TextStore::text_eq` (ADR-0012
+decision 7, Breaking changes, Lifecycle), the `coalesce` caveat to "copies
+nothing else" (ADR-0013 decision 5), and the `BTreeMap` conflict-scan note
+(ADR-0012 decision 4). `MAX_CHUNK > 4` is now stated as a constant constraint
+(ADR-0014 decision 3).
 
 ## Relation to the ADRs
 

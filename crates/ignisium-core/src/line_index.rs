@@ -10,9 +10,10 @@
 
 use std::ops::ControlFlow;
 
+use crate::edit::{Effective, EffectiveKind, normalize};
 use crate::error::{TextError, TextResult};
 use crate::text::TextStore;
-use crate::{TextOffset, TextRange};
+use crate::{TextEdit, TextOffset, TextRange};
 
 /// A zero-based line number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,10 +46,16 @@ impl LineIndex {
     ///
     /// The whole text is walked through `TextStore::for_each_in`, so a rope
     /// pays one visit per chunk and no copy (ADR-0011, ADR-0014).
-    pub fn from_store<S: TextStore>(store: &S) -> Self {
+    ///
+    /// A backend that returns an error for the full range breaks the read
+    /// contract, so the error is surfaced instead of being swallowed: a host
+    /// must never receive an index that silently disagrees with its text
+    /// (ADR-0015 decision 4).
+    pub fn from_store<S: TextStore>(store: &S) -> TextResult<Self> {
         let len = store.len();
+        let mut read_error = None;
 
-        Self::build(len, |emit| {
+        let index = Self::build(len, |emit| {
             let result = store.for_each_in(
                 TextRange::new(TextOffset(0), TextOffset(len)),
                 &mut |piece| {
@@ -58,8 +65,13 @@ impl LineIndex {
                 },
             );
 
-            debug_assert!(result.is_ok(), "the whole range of a store is valid");
-        })
+            read_error = result.err();
+        });
+
+        match read_error {
+            Some(error) => Err(error),
+            None => Ok(index),
+        }
     }
 
     /// Number of bytes in the indexed text.
@@ -208,6 +220,40 @@ impl LineIndex {
         Ok(())
     }
 
+    /// Updates the index for a whole batch, in the same order the document
+    /// applies it.
+    ///
+    /// A host that keeps an index next to a `Document` passes the same
+    /// `edits` it handed to `apply_batch`, after the batch succeeded. The
+    /// edits are normalized and applied back to front here, exactly like the
+    /// document does, so the host does not have to reproduce the ordering or
+    /// the no-op rules itself (ADR-0015 decision 6).
+    pub fn apply_edits(&mut self, edits: &[TextEdit]) -> TextResult<()> {
+        let effective = normalize(edits);
+        let mut ordered: Vec<&Effective<'_>> = effective.iter().collect();
+
+        ordered.sort_by(|left, right| {
+            right
+                .span()
+                .start
+                .cmp(&left.span().start)
+                .then_with(|| left.is_insertion().cmp(&right.is_insertion()))
+                .then_with(|| right.index().cmp(&left.index()))
+        });
+
+        for edit in ordered {
+            match edit.kind() {
+                EffectiveKind::Insert { offset, text } => {
+                    self.apply_edit(TextRange::new(offset, offset), text)?;
+                }
+                EffectiveKind::Delete { range } => self.apply_edit(range, "")?,
+                EffectiveKind::Replace { range, text } => self.apply_edit(range, text)?,
+            }
+        }
+
+        Ok(())
+    }
+
     /// One scan over the text, shared by the borrowed and backend constructors.
     fn build(len: usize, mut emit: impl FnMut(&mut dyn FnMut(&str))) -> Self {
         let mut starts = vec![0];
@@ -246,6 +292,7 @@ impl LineIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Document;
     use crate::text::{RopeTextStore, StringTextStore};
 
     fn line(index: &LineIndex, line: usize) -> Option<(usize, usize)> {
@@ -347,8 +394,8 @@ mod tests {
         let text = format!("{}\r\n{}\n{}", "a".repeat(3_000), "b".repeat(2_000), "c");
 
         let from_text = LineIndex::new(&text);
-        let from_string = LineIndex::from_store(&StringTextStore::from_text(&text));
-        let from_rope = LineIndex::from_store(&RopeTextStore::from_text(&text));
+        let from_string = LineIndex::from_store(&StringTextStore::from_text(&text)).unwrap();
+        let from_rope = LineIndex::from_store(&RopeTextStore::from_text(&text)).unwrap();
 
         assert_eq!(from_text, from_string);
         assert_eq!(from_text, from_rope);
@@ -360,7 +407,7 @@ mod tests {
         // The `\r` and `\n` are placed across the 1 KiB chunk edge, so a
         // per-piece scan has to carry the previous byte into the next piece.
         let text = format!("{}\r\nrest", "a".repeat(1023));
-        let index = LineIndex::from_store(&RopeTextStore::from_text(&text));
+        let index = LineIndex::from_store(&RopeTextStore::from_text(&text)).unwrap();
 
         assert_eq!(index.line_count(), 2);
         assert_eq!(line(&index, 0), Some((0, 1023)));
@@ -499,5 +546,27 @@ mod tests {
 
         assert_eq!(index.len_bytes(), text.len() + 1);
         assert_eq!(index.line_count(), 1);
+    }
+
+    /// `apply_edits` applies the same normalized, back-to-front order as the
+    /// document, so a host does not reproduce the ordering or no-op rules.
+    #[test]
+    fn applying_a_batch_matches_the_document_order() {
+        let text = "a\nbb\nccc\n";
+        let mut document = Document::from_text(text);
+
+        let edits = vec![
+            TextEdit::insert(TextOffset(2), "X"),
+            TextEdit::delete(TextRange::new(TextOffset(4), TextOffset(6))),
+            TextEdit::replace(TextRange::new(TextOffset(1), TextOffset(2)), "Y\nZ"),
+            TextEdit::insert(TextOffset(3), ""),
+        ];
+
+        document.apply_edits(&edits).unwrap();
+
+        let mut index = LineIndex::new(text);
+        index.apply_edits(&edits).unwrap();
+
+        assert_eq!(index, LineIndex::new(&document.text()));
     }
 }

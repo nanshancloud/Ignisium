@@ -77,7 +77,9 @@ wants "the next piece" writes a visitor; a caller that wants the text writes
 revision, because nothing above the trait can observe it except through
 `longest_leaf` (Experimental) and timing. Week 12 re-validates the constant on
 a 500 MiB single line, where the chunk count is 500k; if the constant changes,
-the week 10 probes are re-run.
+the week 10 probes are re-run. The one constraint not to violate: `MAX_CHUNK`
+must stay larger than any single UTF-8 character, because `chunk_text` pulls
+the cut back to a character boundary and would not advance otherwise.
 
 ### 4. A new backend enters through the conformance suite, not through a new shape
 
@@ -86,6 +88,12 @@ piece table, a delta-based store for machine-rate edits) is added by
 implementing `TextStore` and passing `tests/conformance.rs` (G8), including
 "validated means infallible" (G12). It does not add a variant to `TextStore`,
 and it does not need the chunk terms to be public.
+
+The read contract a new backend is held to, now that the line index builds from
+`for_each_in` over the full range: the full-range walk returns `Ok` and hands
+over exactly `len()` bytes. A backend that errors or under-reports breaks
+`LineIndex::from_store` and `text_eq`, which is why both surface or reflect it
+instead of guessing.
 
 ### 5. Nothing in this ADR changes code in week 11
 

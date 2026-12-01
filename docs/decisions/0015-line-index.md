@@ -30,17 +30,22 @@ newline, CRLF, multi-byte characters, and the end of the text.
    - the end of the text belongs to the last line.
 4. **The index stores byte offsets only.** It holds `starts` and `ends`, one
    entry per line, and nothing about the storage. It can be built from a
-   borrowed `&str` or from any `TextStore` through `for_each_in`, so a rope is
-   scanned chunk by chunk and is never materialised.
+   borrowed `&str` (`new`) or from any `TextStore` through `for_each_in`
+   (`from_store`), so a rope is scanned chunk by chunk and is never
+   materialised. `from_store` returns `TextResult<Self>`: a backend that
+   errors on the full range is surfaced, never silently indexed wrong
+   (ADR-0014 decision 4).
 5. **A lookup past the end is `None`, not an error.** Querying is not an edit;
    a scrollbar that asks for a line that no longer exists should not have to
    handle a `Result`.
 6. **The index is host-owned and week 14 makes it incremental.** `Document`
    does not own an index: a host that never displays lines pays no build cost.
-   A host that does owns the `LineIndex` value and calls `apply_edit` for each
-   edit the pipeline accepted. Week 13 could only rebuild; week 14 updates
-   without reading the store. A 100 MiB rebuild takes 30–85 ms, while one
-   `apply_edit` takes about 2 µs
+   A host that does owns the `LineIndex` value and calls `apply_edits` with the
+   same `TextEdit`s it handed to `apply_batch`, after the batch succeeded. The
+   index normalizes and applies them back to front exactly like the document,
+   so the host does not reproduce the ordering or the no-op rules. Week 13
+   could only rebuild; week 14 updates without reading the store. A 100 MiB
+   rebuild takes 30–85 ms, while one edit takes about 2 µs
    (`docs/benchmark/incremental-index-week14.md`).
 
 ## Consequences
@@ -56,6 +61,8 @@ newline, CRLF, multi-byte characters, and the end of the text.
   edit: `O(lines)`, not `O(bytes)`, and `O(1)` for a single line.
 - Multi-byte characters need no special case: the index records byte offsets
   and never slices, so it cannot cut a character.
+- Offsets shift through `i128` and saturate, matching `OffsetMap` (P1-7); a
+  shift that would overflow clamps instead of wrapping.
 
 ## Not decided here
 

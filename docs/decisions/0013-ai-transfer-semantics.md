@@ -216,6 +216,10 @@ backend, 26.5 ms on the rope, both for a copy that shares nothing.
 
 - `Node` holds its children in `Arc`. An edit rebuilds the path it touched and
   copies nothing else; `Rope::clone` becomes a pointer copy.
+- Week 14 caveat: `coalesce` may also copy a neighbouring under-full leaf or
+  internal sibling that the edit itself did not touch, so "copies nothing else"
+  is a bound on the path, not an exact statement. A coalesced sibling is at
+  most one chunk or one node, so that copy stays small.
 - No public API change: `Rope: Clone` keeps its signature and changes its cost.
   A clone is still isolated from later edits (copy on write), so a host that
   relied on "clone is an independent document" is unaffected.

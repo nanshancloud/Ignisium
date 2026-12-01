@@ -236,6 +236,7 @@ fn suite<S: TextStore>(load: fn(&str) -> S) {
 
     validated_edits_never_fail(load);
     validated_replaces_never_fail(load);
+    a_large_replacement_agrees_across_backends(load);
     a_checked_batch_applies(load);
 }
 
@@ -265,6 +266,29 @@ fn validated_replaces_never_fail<S: TextStore>(load: fn(&str) -> S) {
             );
             assert_eq!(store.len(), start + 1 + (text.len() - end));
         }
+    }
+}
+
+/// A replacement larger than one chunk takes the rope's delete-then-insert
+/// path; the two backends must still agree and not fail after validation
+/// (the W13 review found this path was not exercised).
+fn a_large_replacement_agrees_across_backends<S: TextStore>(load: fn(&str) -> S) {
+    let replacement = "x".repeat(3 * 1024 + 7);
+
+    for (text, current) in [
+        ("abc", range(1, 2)),
+        ("hello world", range(0, 5)),
+        ("你好世界", range(0, 3)),
+    ] {
+        let mut store = load(text);
+        let mut expected = text.to_string();
+        expected.replace_range(current.start.0..current.end.0, &replacement);
+
+        assert_eq!(store.validate_range(current), Ok(()));
+        store.replace(current, &replacement).unwrap();
+
+        assert_eq!(store.len(), expected.len());
+        assert_eq!(store.text().as_ref(), expected.as_str());
     }
 }
 

@@ -186,6 +186,13 @@ that loop twice is more expensive than touching it once. Per the benchmark gate,
 `benches/edit_batch.rs` records the pairwise and swept forms at 1 000 and 10 000
 edits before the change is accepted as an improvement.
 
+Implementation note (week 13): same-offset insertions never conflict, and a
+token stream can put thousands of them in one batch. The walk therefore keeps
+ranges in one active window and insertions in a `BTreeMap` keyed by offset, so
+an insertion queries only the window that contains it instead of comparing with
+every insertion seen so far. The cost is still `O(k log k + p)`; merging the
+two back into one window would reintroduce the quadratic case.
+
 ### 5. `for_each_in` can stop
 
 ```rust
@@ -258,6 +265,12 @@ Without that contract, a batch can fail after some edits have been applied,
 which contradicts ADR-0006's "all or nothing". Today this cannot happen; the
 point is to make that a stated property with a test, not an observation.
 
+Week 13 refinement: the rope keeps the single walk only while `text.len() <=
+MAX_CHUNK`. A larger replacement is deleted in one pass and then inserted chunk
+by chunk, because one walk would hand a parent every chunk of the replacement
+at once and create an internal node with thousands of children (P1-1). The
+trait contract is unchanged: a validated replacement still cannot fail.
+
 ### 7. Equality is content, not layout
 
 `Rope` derives `PartialEq` over `Node`, so two ropes holding the same text in a
@@ -280,6 +293,11 @@ then derives over `store`, so the leak reaches `Document`.
 Cost: comparison is O(n) without allocation; the derived tree comparison was
 also O(n), but compared layout. A lockstep chunk comparator that avoids the
 materialised string is a week 12 refinement, not a contract change.
+
+Week 13 added `TextStore::text_eq` so `Document::text_eq` forwards to the
+backend: the rope compares chunk by chunk, and the trait default compares
+`text()`. A third backend that wants the no-allocation claim overrides it;
+otherwise the default is correct, just allocating.
 
 ## Consequences
 
@@ -312,6 +330,7 @@ materialised string is a week 12 refinement, not a contract change.
 | `for_each_in` visitor returns `ControlFlow<()>` | return `ControlFlow::Continue(())` from the closure; `for_each_in(range, &mut \|p\| { ..; Continue(()) })` |
 | `Rope` equality is content based | a host that relied on layout equality has to compare `leaf_count` / `longest_leaf` explicitly |
 | `TextStore` gains `replace` with a default | custom backends keep compiling; override it only to fuse the two calls |
+| `TextStore` gains `text_eq` with a default | custom backends keep compiling; override it to compare chunks instead of `text()` |
 | `Document::text_eq` added | additive |
 
 ## Lifecycle
@@ -323,6 +342,7 @@ materialised string is a week 12 refinement, not a contract change.
 | `Document::text_eq` | Experimental | content comparison for undo and dirty checking |
 | `TextStore::for_each_in` | Experimental | signature changes now, before any host |
 | `TextStore::replace` | Experimental | default implementation, fused by the rope in W12 |
+| `TextStore::text_eq` | Experimental | default compares `text()`; the rope overrides chunk by chunk |
 | `Rope` `PartialEq` | Experimental | content equality |
 
 ## Future

@@ -84,11 +84,11 @@ fn probe<S: TextStore + Clone>(backend: &str, text: &str, load: fn(&str) -> S) {
     // every byte. That is the cost incremental indexing removes in week 14.
     let document = Document::from_store(load(text));
     measure("line_index", || {
-        let index = LineIndex::from_store(document.store());
+        let index = LineIndex::from_store(document.store()).unwrap();
         black_box(index.line_count());
     });
 
-    let mut index = LineIndex::from_store(document.store());
+    let mut index = LineIndex::from_store(document.store()).unwrap();
     measure("line_index_edit", || {
         let at = TextOffset(middle);
         index.apply_edit(TextRange::new(at, at), "x").unwrap();
