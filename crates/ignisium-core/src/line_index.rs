@@ -129,9 +129,11 @@ impl LineIndex {
     /// therefore costs the length of the inserted text, not the length of the
     /// document (ADR-0015).
     ///
-    /// A `\r\n` pair split across the edit boundary is treated as two breaks
-    /// (`\r` belongs to the text before the edit); a full rebuild resolves
-    /// that case exactly if a host needs to be strict about it.
+    /// A `\r\n` pair split by the edit boundary is not handled exactly: when
+    /// the edit lands between `\r` and `\n`, the affected line's end can be
+    /// off by one byte. A host that edits CRLF text at that byte must rebuild
+    /// the index from the store instead of relying on the incremental update
+    /// (ADR-0015).
     pub fn apply_edit(&mut self, range: TextRange, replacement: &str) -> TextResult<()> {
         if range.start.0 > range.end.0 {
             return Err(TextError::InvalidRange {

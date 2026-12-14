@@ -22,13 +22,16 @@ likely to diverge between hosts.
    (ADR-0003). Keeping it a value means no lifetime ties a cursor to a store.
 2. **A selection is an anchor and a head.** The anchor is where the selection
    started and the head is where it is now, so `anchor < head` is forward and
-   `anchor > head` backward; a collapsed selection is a caret. `range()`
+   `anchor > head` backward; a collapsed selection is a caret, and its
+   `direction()` is `Forward` (the head is not before the anchor). `range()`
    returns the normalized half-open range either way.
 3. **A multi-selection is sorted and disjoint.** On construction and after any
    change the selections are ordered by range, no two overlap or touch, and no
-   two are the same. The last selection is the primary one. Touching
-   selections merge, so a caret that lands on the edge of another selection is
-   absorbed rather than kept as a second entry.
+   two are the same. The primary selection is the one with the right-most
+   range (the last after normalization), not the most recently added. Touching
+   selections merge into their union, so a caret that lands on the edge of
+   another selection is absorbed, and a selection contained inside another
+   does not shrink it.
 4. **Moving through a batch is one rule, forwarded, not re-derived.** `Cursor`,
    `Selection` and `MultiSelection` each expose `map(&OffsetMap)`. Both
    endpoints of a selection follow `OffsetMap::map`, so a selection inside a
@@ -37,7 +40,8 @@ likely to diverge between hosts.
    can collapse two carets onto one point or merge what used to be disjoint.
 5. **Selections do not own or borrow a document.** They are pure values; the
    host keeps them in step with the document by passing the same batch to
-   `apply_batch` and to `map`.
+   `apply_batch` and to `map`. The plain `apply_edits` path returns no
+   `OffsetMap`, so a host that must move its selections uses `apply_batch`.
 
 ## Consequences
 

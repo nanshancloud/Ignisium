@@ -54,6 +54,10 @@ newline, CRLF, multi-byte characters, and the end of the text.
 - Building is `O(n)` on both backends and allocates two `usize` per line.
 - The CRLF rule is covered across a chunk boundary, so a per-chunk scan cannot
   lose the `\r` of a pair split between two pieces.
+- The incremental update is exact except when an edit splits a `\r\n` pair
+  (an edit landing between `\r` and `\n`): then the affected line's end can be
+  off by one byte, and a host that edits CRLF text at that byte must rebuild
+  the index from the text rather than trust the incremental result.
 - The index is a pure function of the text and the byte offsets, so the week
   14 incremental update is checked against a full rebuild after every step of
   a 500-edit random sequence.

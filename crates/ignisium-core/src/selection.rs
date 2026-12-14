@@ -141,7 +141,9 @@ impl MultiSelection {
         self.selections.is_empty()
     }
 
-    /// The primary selection: the last one, or `None` when there are none.
+    /// The primary selection: the one with the right-most range, or `None`
+    /// when there are none. It is the last after normalization, not the most
+    /// recently added one.
     pub fn primary(&self) -> Option<&Selection> {
         self.selections.last()
     }
@@ -159,7 +161,8 @@ impl MultiSelection {
         )
     }
 
-    /// Adds a selection; it becomes the primary one.
+    /// Adds a selection and re-normalizes. The primary selection remains the
+    /// one with the right-most range, not the one just added.
     pub fn add(&mut self, selection: Selection) {
         self.selections.push(selection);
         self.selections = normalize(std::mem::take(&mut self.selections));
@@ -182,9 +185,14 @@ fn normalize(mut selections: Vec<Selection>) -> Vec<Selection> {
         };
 
         // Two selections that touch or overlap (their ranges share an edge or
-        // more) become one: the anchor of the first, the head of the second.
+        // more) become one, covering the union of the two ranges. Taking the
+        // extremes, not "first anchor / second head", is what keeps a
+        // selection contained inside another from shrinking it, and two
+        // opposite-direction selections over the same span from collapsing.
         if last.range().end.0 >= selection.range().start.0 {
-            *last = Selection::new(last.anchor(), selection.head());
+            let left = last.range().start.min(selection.range().start);
+            let right = last.range().end.max(selection.range().end);
+            *last = Selection::new(left, right);
         } else {
             out.push(selection);
         }
@@ -288,12 +296,39 @@ mod tests {
     }
 
     #[test]
-    fn adding_makes_the_new_selection_primary() {
-        let mut multi = MultiSelection::single(Selection::from_range(range(0, 2)));
+    fn primary_is_the_right_most_selection_not_the_last_added() {
+        let mut multi = MultiSelection::single(Selection::from_range(range(5, 8)));
 
-        multi.add(Selection::from_range(range(4, 6)));
+        // Adding a selection to the left does not move the primary.
+        multi.add(Selection::from_range(range(0, 2)));
 
         assert_eq!(multi.len(), 2);
-        assert_eq!(multi.primary(), Some(&Selection::from_range(range(4, 6))));
+        assert_eq!(multi.primary(), Some(&Selection::from_range(range(5, 8))));
+    }
+
+    /// A selection contained inside another must not shrink the result to the
+    /// inner one; the merge covers the union (P0-1).
+    #[test]
+    fn a_contained_selection_does_not_shrink_its_parent() {
+        let merged = MultiSelection::new(vec![
+            Selection::from_range(range(0, 10)),
+            Selection::from_range(range(2, 3)),
+        ]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged.primary(), Some(&Selection::from_range(range(0, 10))));
+    }
+
+    /// Two selections over the same span but opposite directions merge into
+    /// the union, forward, instead of collapsing to a caret (P0-1).
+    #[test]
+    fn opposite_directions_merge_into_the_union_forward() {
+        let merged = MultiSelection::new(vec![
+            Selection::new(offset(1), offset(3)),
+            Selection::new(offset(3), offset(1)),
+        ]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged.primary(), Some(&Selection::from_range(range(1, 3))));
     }
 }
