@@ -10,6 +10,7 @@ mod line_index;
 mod metadata;
 mod offset_map;
 mod revision;
+mod selection;
 mod text;
 
 pub use document::Document;
@@ -19,4 +20,5 @@ pub use line_index::{LineIndex, LineNumber};
 pub use metadata::DocumentMetadata;
 pub use offset_map::OffsetMap;
 pub use revision::RevisionId;
+pub use selection::{Cursor, Direction, MultiSelection, Selection};
 pub use text::{Rope, RopeTextStore, StringTextStore, TextOffset, TextRange, TextStore};

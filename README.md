@@ -8,9 +8,9 @@ the host. It aims at a small stable API that can evolve for years.
 
 ## Status
 
-Early development. Weeks 1 to 14 of the development plan are done: a document
+Early development. Weeks 1 to 15 of the development plan are done: a document
 model, two storage backends, an edit pipeline, a long-line baseline, incremental
-line indexing and O(1) snapshots on the rope.
+line indexing, O(1) snapshots on the rope, and cursors and selections.
 
 ```text
 Document<S> ──► TextStore ──► StringTextStore ──► String
@@ -29,11 +29,11 @@ Document<S> ──► TextStore ──► StringTextStore ──► String
 | Replacements | `TextStore::replace`: one store call per edit, one tree walk on the rope |
 | Long lines | 10/100 MiB baseline; zero-copy `for_each_in` viewports; sibling coalescing after deletes |
 | Line indexing | `LineIndex`: byte offset to line and back, zero-materialisation build, incremental `apply_edit` |
+| Selections | `Cursor` / `Selection` / `MultiSelection`, moved through a batch by `OffsetMap` |
 | Snapshots | `RopeTextStore` clones share nodes; an edit copies only the changed path |
 | Tests | one conformance suite runs against every backend |
 
-Missing: selection, undo, search, styling, layout, rendering and the platform
-layer.
+Missing: undo, search, styling, layout, rendering and the platform layer.
 
 ## Example
 
