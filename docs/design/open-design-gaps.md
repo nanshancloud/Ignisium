@@ -545,3 +545,7 @@ nothing else" (ADR-0013 decision 5), and the `BTreeMap` conflict-scan note
 - ADR-0014 keeps the chunk model behind the boundary: chunk terms stay internal,
   the host keeps offsets and three read calls, and a new backend enters through
   the conformance suite.
+- ADR-0016 fixes where a selection goes after an edit; ADR-0017 fixes where an
+  undo lives: the inverse is one `Replace` per contiguous region, captured in
+  `ignisium-history` before the text moves and replayed through the same edit
+  pipeline with a manager-held revision guard.

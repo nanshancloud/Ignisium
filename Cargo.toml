@@ -1,6 +1,7 @@
 ﻿[workspace]
 members = [
     "crates/ignisium-core",
+    "crates/ignisium-history",
 ]
 
 resolver = "3"
