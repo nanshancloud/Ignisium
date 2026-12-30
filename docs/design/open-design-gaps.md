@@ -549,3 +549,6 @@ nothing else" (ADR-0013 decision 5), and the `BTreeMap` conflict-scan note
   undo lives: the inverse is one `Replace` per contiguous region, captured in
   `ignisium-history` before the text moves and replayed through the same edit
   pipeline with a manager-held revision guard.
+- ADR-0018 answers the undo memory question: the stack is `O(edits)`, not
+  `O(document)`, capped by `set_capacity` and observed through
+  `retained_bytes`.

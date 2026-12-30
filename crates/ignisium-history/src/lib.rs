@@ -72,6 +72,10 @@ pub struct UndoManager<S: TextStore = StringTextStore> {
     undo: Vec<Record>,
     redo: Vec<Record>,
 
+    /// Maximum number of undo steps to keep; the oldest is dropped once the
+    /// stack grows past it.
+    capacity: usize,
+
     /// The revision the document was at after the last operation this manager
     /// performed. A document that is not there when the next undo or redo
     /// arrives has been changed behind the manager's back.
@@ -92,9 +96,28 @@ impl<S: TextStore> UndoManager<S> {
         Self {
             undo: Vec::new(),
             redo: Vec::new(),
+            capacity: usize::MAX,
             last_seen: None,
             _store: std::marker::PhantomData,
         }
+    }
+
+    /// The maximum number of undo steps this manager keeps.
+    ///
+    /// The default is unbounded ([`usize::MAX`]).
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Caps the undo stack, dropping the oldest steps when it is exceeded.
+    ///
+    /// This is the compaction knob for the operation-log model (ADR-0018):
+    /// because a record costs `O(edit size)` regardless of document size, a
+    /// fixed step count is a fixed memory ceiling. Setting a capacity below the
+    /// current stack length drops the oldest steps immediately.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        self.evict();
     }
 
     /// Whether there is a step to undo.
@@ -122,6 +145,27 @@ impl<S: TextStore> UndoManager<S> {
         self.undo.clear();
         self.redo.clear();
         self.last_seen = None;
+    }
+
+    /// Total bytes of edit payload the undo stack retains.
+    ///
+    /// A record stores its forward edits and their inverse, both sized by the
+    /// edit, so this is the quantity that matters for memory: it grows with the
+    /// number and size of the edits, not with the document length (ADR-0018).
+    /// It counts the text held by each edit, not the per-record overhead of the
+    /// vectors and strings, so it is a floor, not an exact heap reading.
+    pub fn retained_bytes(&self) -> usize {
+        self.undo
+            .iter()
+            .map(|record| {
+                record
+                    .forward
+                    .iter()
+                    .chain(record.inverse.iter())
+                    .map(edit_bytes)
+                    .sum::<usize>()
+            })
+            .sum()
     }
 
     /// Applies `edits` to `doc` and records how to reverse them.
@@ -163,9 +207,18 @@ impl<S: TextStore> UndoManager<S> {
 
         self.undo.push(Record { forward, inverse });
         self.redo.clear();
+        self.evict();
         self.last_seen = Some(revision);
 
         Ok(revision)
+    }
+
+    /// Drops the oldest undo steps once the stack exceeds its capacity.
+    fn evict(&mut self) {
+        if self.undo.len() > self.capacity {
+            let excess = self.undo.len() - self.capacity;
+            self.undo.drain(..excess);
+        }
     }
 
     /// Reverses the most recent recorded step.
@@ -268,6 +321,15 @@ fn replacement_len(edit: &TextEdit) -> usize {
     match edit {
         TextEdit::Insert { text, .. } | TextEdit::Replace { text, .. } => text.len(),
         TextEdit::Delete { .. } => 0,
+    }
+}
+
+/// The bytes an edit stores: its payload text, plus the range it acts on.
+fn edit_bytes(edit: &TextEdit) -> usize {
+    match edit {
+        TextEdit::Insert { text, .. } => text.len(),
+        TextEdit::Delete { range } => range.len(),
+        TextEdit::Replace { range, text } => range.len() + text.len(),
     }
 }
 
@@ -685,6 +747,69 @@ mod tests {
 
         assert!(!manager.can_undo());
         assert!(!manager.can_redo());
+    }
+
+    #[test]
+    fn capacity_is_unbounded_by_default() {
+        let manager = UndoManager::<StringTextStore>::new();
+
+        assert_eq!(manager.capacity(), usize::MAX);
+    }
+
+    #[test]
+    fn capacity_evicts_the_oldest_steps() {
+        let mut document = doc("a");
+        let mut manager = UndoManager::new();
+        manager.set_capacity(2);
+
+        for ch in ["b", "c", "d"] {
+            let offset = document.len();
+            manager
+                .record(&mut document, &[TextEdit::insert(TextOffset(offset), ch)])
+                .unwrap();
+        }
+
+        // Only the two most recent steps survive; the oldest is gone.
+        assert_eq!(manager.undo_len(), 2);
+        assert_eq!(document.text(), "abcd");
+    }
+
+    #[test]
+    fn lowering_capacity_evicts_immediately() {
+        let mut document = doc("a");
+        let mut manager = UndoManager::new();
+
+        for ch in ["b", "c", "d"] {
+            let offset = document.len();
+            manager
+                .record(&mut document, &[TextEdit::insert(TextOffset(offset), ch)])
+                .unwrap();
+        }
+        assert_eq!(manager.undo_len(), 3);
+
+        manager.set_capacity(1);
+        assert_eq!(manager.undo_len(), 1);
+    }
+
+    #[test]
+    fn evicted_steps_cannot_be_reached_by_undo() {
+        let mut document = doc("");
+        let mut manager = UndoManager::new();
+        manager.set_capacity(1);
+
+        manager
+            .record(&mut document, &[TextEdit::insert(TextOffset(0), "a")])
+            .unwrap();
+        manager
+            .record(&mut document, &[TextEdit::insert(TextOffset(1), "b")])
+            .unwrap();
+        assert_eq!(document.text(), "ab");
+
+        // Undoing twice would want the first insert, which capacity dropped.
+        manager.undo(&mut document).unwrap();
+        assert_eq!(document.text(), "a");
+        assert_eq!(manager.undo(&mut document).unwrap(), None);
+        assert_eq!(document.text(), "a");
     }
 
     #[test]
