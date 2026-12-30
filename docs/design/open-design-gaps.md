@@ -552,3 +552,6 @@ nothing else" (ADR-0013 decision 5), and the `BTreeMap` conflict-scan note
 - ADR-0018 answers the undo memory question: the stack is `O(edits)`, not
   `O(document)`, capped by `set_capacity` and observed through
   `retained_bytes`.
+- ADR-0019 fixes where a search lives and how a boundary-straddling match is
+  found: a `Matcher` trait with a streaming `scan` that carries a chunk tail,
+  so a search never materialises the range.

@@ -2,6 +2,7 @@
 members = [
     "crates/ignisium-core",
     "crates/ignisium-history",
+    "crates/ignisium-search",
 ]
 
 resolver = "3"
