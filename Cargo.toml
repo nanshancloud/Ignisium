@@ -4,3 +4,13 @@ members = [
 ]
 
 resolver = "3"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+strip = true          # 去掉符号信息，可减 50%–70%[citation:11]
+opt-level = "z"       # 为体积优化（可试 "s" 对比）
+lto = true            # 链接时优化，删死代码
+codegen-units = 1     # 牺牲编译并行度换取更彻底的优化
+panic = "abort"       # 去掉 panic 展开相关代码
